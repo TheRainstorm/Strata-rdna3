@@ -97,7 +97,63 @@ def quant_q8_0(w):
     return out.tobytes()
 
 
-def pack(st_path, cfg_path, out_path, say=print):
+def quant_q4_0(w):
+    """GGUF Q4_0 blocks (18B / 32 vals): fp16 scale d + 16B packed nibbles (lo = 0..15, hi = 16..31), q = round(w/d) + 8 in [0..15]."""
+    w = np.ascontiguousarray(w, dtype=np.float32)
+    assert w.ndim == 2
+    rows, cols = w.shape
+    assert cols % 512 == 0, f"q4_0 cols={cols} not multiple of 512"
+    assert rows % 16 == 0, f"q4_0 rows={rows} not multiple of 16"
+    b = w.reshape(rows, cols // 32, 32)
+    # Match ggml Q4_0: scale by signed max-abs element (d = amax / -8) so largest magnitude hits -8 cleanly
+    idx = np.argmax(np.abs(b), axis=-1, keepdims=True)
+    maxv = np.take_along_axis(b, idx, axis=-1)[..., 0]
+    d = maxv / -8.0
+    inv = np.where(d != 0.0, 1.0 / np.where(d == 0.0, 1.0, d), 0.0)
+    q = np.clip(np.trunc(b * inv[..., None] + 8.5), 0, 15).astype(np.uint8)
+    packed = q[..., :16] | (q[..., 16:] << 4)
+    out = np.empty((rows, cols // 32, 18), dtype=np.uint8)
+    out[..., :2] = d.astype(np.float16).view(np.uint8).reshape(rows, cols // 32, 2)
+    out[..., 2:] = packed
+    return out.tobytes()
+
+
+def _use_q4(name, quant_mode):
+    """Decide whether a matrix tensor uses q4_0 under the requested quantization mode.
+    Note: tensors fused into a single gemm({...}) call must share the same dtype."""
+    if quant_mode == "q8_0":
+        return False
+    if quant_mode == "q4_all":
+        return not name.startswith(("ctx.inject.", "si.up."))
+    # Big bandwidth-bound body matrices (~470 MB in Q8_0 -> ~250 MB in Q4_0), keeping Tail (Infinity-Cache resident)
+    # and small/sensitive projections (k_proj/v_proj/aconv/mconv/o_adapt/gdn_ab/qsp/aux/ctx_inject) in Q8_0.
+    # Layer 0 fuses {q_proj, k_proj, v_proj}, so l.0.q_proj stays Q8_0 unless q4_body quantizes l.0.{k,v}_proj too.
+    if quant_mode == "q4_mix":
+        if name in ("ctx.proj", "si.down", "mtp.eh", "aux.down"):
+            return True
+        if name.startswith("l."):
+            parts = name.split(".")
+            li, suf = int(parts[1]), parts[2]
+            if suf in ("mlp_gate", "mlp_up", "mlp_down", "o_proj", "gdn_q_proj", "gdn_z_proj", "gdn_kv_proj", "gdn_out_proj"):
+                return True
+            if suf == "q_proj" and li >= 1:
+                return True
+            if suf in ("q_proj", "k_proj", "v_proj") and li == 0:
+                return True
+        return False
+    if quant_mode == "q4_body":
+        # Everything except tail.* and tiny gating/router/norm projections
+        if name.startswith("tail."):
+            return False
+        if name.endswith((".gdn_ab_proj", ".cg_h_down", ".o_adapt_down", ".router", ".aconv_proj", ".mconv_proj")):
+            return False
+        if name.startswith(("ctx.inject.", "si.up.")):
+            return False
+        return True
+    raise ValueError(f"unknown quant mode: {quant_mode}")
+
+
+def pack(st_path, cfg_path, out_path, say=print, quant_mode="q8_0"):
     with open(cfg_path, encoding="utf-8") as fh:
         cfg = json.load(fh)
     dc = cfg["dspine2_config"]
@@ -112,7 +168,10 @@ def pack(st_path, cfg_path, out_path, say=print):
 
     def add_q8(name, arr):
         arr = np.ascontiguousarray(arr, dtype=np.float32)
-        add(name, "q8_0", arr.shape, quant_q8_0(arr))
+        if _use_q4(name, quant_mode):
+            add(name, "q4_0", arr.shape, quant_q4_0(arr))
+        else:
+            add(name, "q8_0", arr.shape, quant_q8_0(arr))
 
     def add_bf16(name, arr_u16):
         arr_u16 = np.ascontiguousarray(arr_u16, dtype=np.uint16)
@@ -357,9 +416,15 @@ def pack(st_path, cfg_path, out_path, say=print):
 
 
 def main():
-    if len(sys.argv) < 4:
+    args = sys.argv[1:]
+    quant_mode = "q8_0"
+    if "--quant" in args:
+        i = args.index("--quant")
+        quant_mode = args[i + 1]
+        del args[i : i + 2]
+    if len(args) < 3:
         sys.exit(__doc__)
-    pack(*sys.argv[1:4])
+    pack(args[0], args[1], args[2], quant_mode=quant_mode)
 
 
 if __name__ == "__main__":

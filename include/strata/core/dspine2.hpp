@@ -60,10 +60,16 @@ public:
                         const int32_t* qsa_sel_5_opt, int64_t qsa_layer_stride, int64_t qsa_row_stride,
                         int qsa_k_raw, bool is_cont, cudaStream_t wait_stream, std::string& err);
 
+    /// Bind verifier's fixed device output buffers so commit_verify can fuse directly into the draft graph
+    /// and overlap with ver.commit() (zero host wait on wait_stream).
+    void bind_verify_buffers(const float* head_mixed, const float* tap_dev,
+                             const int32_t* qsa_sel_5, int64_t qsa_layer_stride, int64_t qsa_row_stride);
+
     /// Commit captured target states from a verify window (rows `0..n_commit-1` accepted, `new_seq_len = p + n_commit`).
+    /// When `defer_to_draft` is true and verify buffers are bound, defers the copy into the immediately following draft() graph.
     bool commit_verify(const float* head_mixed, const float* tap_dev, int n_commit, int64_t new_seq_len,
                        const int32_t* qsa_sel_5, int64_t qsa_layer_stride, int64_t qsa_row_stride,
-                       int qsa_k_raw, cudaStream_t wait_stream, std::string& err);
+                       int qsa_k_raw, cudaStream_t wait_stream, std::string& err, bool defer_to_draft = false);
 
     /// Run one DSpine2-b8 draft round for anchor token `anc_tok` at position `anc_pos` (`= seq_len`).
     /// Writes 7 greedy draft token IDs to `out_toks[0..6]`.
@@ -108,6 +114,7 @@ public:
     int64_t rounds = 0;
     double ms_draft = 0.0;
     double ms_gpu = 0.0;
+    double ms_wait = 0.0;
     double ms_capture = 0.0;
     void print_profile() const;
 
@@ -144,6 +151,21 @@ private:
     int32_t* h_pairs_ = nullptr;          ///< pinned, mapped (slot, token) pairs for the ring scatter
     int32_t* d_pairs_ = nullptr;
     cudaEvent_t ring_done_ = nullptr;
+    // Zero-VRAM Pass-1 prefix head + 64-slot extra token ring (control + recent out-of-prefix tokens)
+    int p1_prefix_ = 0;
+    int32_t* h_p1_extra_ = nullptr;       ///< mapped pinned [64]
+    int32_t* m_p1_extra_ = nullptr;
+    int32_t* d_p1_extra_ = nullptr;       ///< device [64]
+    int p1_extra_cnt_ = 0, p1_extra_next_ = 0;
+    // Device-side ver.commit() overlap + fused commit_verify
+    bool overlap_ = true;
+    int32_t* d_ver_done_ = nullptr;       ///< device sequence counter written on wait_stream after ver.commit()
+    int32_t ver_seq_ = 0;
+    const float* ver_head_mixed_ = nullptr;
+    const float* ver_tap_dev_ = nullptr;
+    const int32_t* ver_qsa_sel_5_ = nullptr;
+    int64_t ver_qsa_lstride_ = 0, ver_qsa_rstride_ = 0;
+    struct PendingCommit { bool active = false; int n_commit = 0; int32_t new_seq_len = 0; int qsa_k_raw = 0; } pend_commit_;
     bool record_step(cudaStream_t cs, std::string& err, bool capture_dbg = false);
     bool ensure_graph(std::string& err);
 

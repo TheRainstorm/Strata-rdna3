@@ -4,6 +4,7 @@
 // OwnDispatch compatibility, and are CUDA/HIP-graph-capturable (batch=1 solo decode, B=7 proposals).
 #pragma once
 
+#include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 
 #include <cstddef>
@@ -174,9 +175,12 @@ void dsp2_qsp_rms_writeback(const float* h_in_7, const float* wproj_7, const flo
 
 // ---- Stage 3: Pass-1 Full-Vocab Top-K (2-Stage Exact Top-K up to 1944)
 // idmap (optional, V entries): row -> token id (a pruned Pass-1 head's rows); the candidates come out as token ids.
+// extra_ids (optional): up to 64 extra token IDs (control + recent out-of-prefix tokens) injected into
+// the last *n_extra_ptr slots of out_cand_ids_7xk so Tail rescores them against the full head.
 void dsp2_vocab_topk(const float* logits_7xV, int V, int k_cand,
                      float* stage1_v, int32_t* stage1_i, int32_t* out_cand_ids_7xk, void* stream,
-                     const int32_t* idmap = nullptr);
+                     const int32_t* idmap = nullptr, const int32_t* extra_ids = nullptr,
+                     const int32_t* n_extra_ptr = nullptr);
 
 // ---- Stage 4: 7-Step Causal Tail Corrector
 void dsp2_tail_innov_prep(const int32_t* cur_tok, int emb_type, const void* emb_w, size_t emb_rb,
@@ -196,6 +200,7 @@ void dsp2_tail_add_rmsnorm(const float* a, const float* b, const float* nw,
                            float* sum_out, float* norm_out, float eps, void* stream,
                            void* xq = nullptr, float* xd = nullptr);
 
+void dsp2_tail_swiglu_quant(const float* gate, const float* up, int I, void* xq, float* xd, void* stream);
 void dsp2_tail_pfx7_attn(const float* q, const float* k, const float* v,
                          float* k_buf_16x7x128, float* v_buf_16x7x128,
                          float* ao_out_2048, int step_s, void* stream,
@@ -215,5 +220,21 @@ void dsp2_commit_states(const float* head_mixed, const float* tap_dev, int n_tap
 void dsp2_normalize_qsa_slots(const int32_t* raw_sel_5, int64_t layer_stride, int64_t row_stride,
                               int last_off, int k_raw, int64_t seq_len, int k_sel, int w_loc,
                               int32_t* out_slots_5, int32_t* out_cnts_5, void* stream);
+
+
+// ---- Tiled Q4_0 dp4a GEMM (shares planar int8+f32 activation buffer with df2_gemm)
+void dsp2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream);
+void dsp2_gemm_q4(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream);
+
+// ---- Device-side ver.commit() overlap + fused graph-internal commit_verify
+void dsp2_signal_seq(int32_t* d_seq, int32_t val, void* stream);
+void dsp2_wait_seq(int32_t* d_seq, const int32_t* d_target, void* stream);
+void dsp2_commit_verify_dev(const float* head_mixed, const float* tap_dev, int n_taps,
+                            int aux_slot0, int bnd34_slot, int bnd38_slot,
+                            const int32_t* raw_sel_5, int64_t qsa_layer_stride, int64_t qsa_row_stride,
+                            int k_sel, int w_loc, const int32_t* d_meta_commit4,
+                            float* h_prev_out, float* aux_prev_out,
+                            float* bnd34_out, float* bnd38_out, uint8_t* bnd_valid_out,
+                            int32_t* out_slots_5, int32_t* out_cnts_5, void* stream);
 
 }  // namespace strata::kernels

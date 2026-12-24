@@ -12824,6 +12824,8 @@ int main(int argc, char** argv) {
                 use_dsp2 = false;
             } else {
                 dsp2.set_exit_conf(dsp2_exit_conf(o.draft_conf));
+                dsp2.bind_verify_buffers(ver.head_mixed_dev(), ver.tap_dev(), ver.qsa_sel_5_dev(),
+                                         ver.qsa_sel_layer_stride(), ver.qsa_sel_cap());
                 std::fprintf(stderr, "strata serve: DSpine2-b8 drafter on (%s, k_cand=%d, %.0f MiB VRAM, tail exit %.2f), %s\n",
                              o.draft_model.c_str(), dsp2.k_cand(), (double) dsp2.vram_bytes() / 1048576.0, (double) dsp2.exit_conf(),
                              dsp2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback");
@@ -22751,7 +22753,7 @@ int main(int argc, char** argv) {
                     const int64_t new_seq_len = p + a + 1;
                     drafted = dsp2.commit_verify(ver.head_mixed_dev(), ver.tap_dev(), a + 1, new_seq_len,
                                                  ver.qsa_sel_5_dev(), ver.qsa_sel_layer_stride(), ver.qsa_sel_cap(),
-                                                 (int) std::min<int64_t>(new_seq_len, ver.qsa_sel_cap()), ver.stream(), err);
+                                                 (int) std::min<int64_t>(new_seq_len, ver.qsa_sel_cap()), ver.stream(), err, draft_now);
                     if (drafted) dsp2.note_tokens(outv.data(), a + 1);   // the committed tokens into the Pass-1 ring
                     if (drafted && draft_now) {
                         int32_t dd[strata::core::Dspine2Drafter::kProposals];
@@ -23949,6 +23951,8 @@ int main(int argc, char** argv) {
         }
         if (use_dsp2) {
             dsp2.set_exit_conf(dsp2_exit_conf(o.draft_conf));
+            dsp2.bind_verify_buffers(ver.head_mixed_dev(), ver.tap_dev(), ver.qsa_sel_5_dev(),
+                                     ver.qsa_sel_layer_stride(), ver.qsa_sel_cap());
             std::fprintf(stderr, "strata generate: DSpine2-b8 drafter on (%s, k_cand=%d, %.0f MiB VRAM, tail exit %.2f)\n",
                          o.draft_model.c_str(), dsp2.k_cand(), (double) dsp2.vram_bytes() / 1048576.0, (double) dsp2.exit_conf());
         }
@@ -24316,7 +24320,7 @@ int main(int argc, char** argv) {
                 const int64_t new_seq_len = p + a_ + 1;
                 if (!dsp2.commit_verify(ver.head_mixed_dev(), ver.tap_dev(), a_ + 1, new_seq_len,
                                         ver.qsa_sel_5_dev(), ver.qsa_sel_layer_stride(), ver.qsa_sel_cap(),
-                                        (int) std::min<int64_t>(new_seq_len, ver.qsa_sel_cap()), ver.stream(), err)) return false;
+                                        (int) std::min<int64_t>(new_seq_len, ver.qsa_sel_cap()), ver.stream(), err, true)) return false;
                 dsp2.note_tokens(outv.data(), a_ + 1);   // the committed tokens into the Pass-1 ring
                 int32_t dd[strata::core::Dspine2Drafter::kProposals];
                 float pp[strata::core::Dspine2Drafter::kProposals];
@@ -24663,8 +24667,8 @@ int main(int argc, char** argv) {
         (void) pool_ms0;
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_dsp2 && dsp2.rounds > 0)
-            std::printf("%-24s %.3f ms/round drafting (%lld rounds, GPU %.3f), %.0f MiB of VRAM\n", "dspine2", dsp2.ms_draft / (double) dsp2.rounds,
-                        (long long) dsp2.rounds, dsp2.ms_gpu / (double) dsp2.rounds, (double) dsp2.vram_bytes() / 1048576.0);
+            std::printf("%-24s %.3f ms/round drafting (%lld rounds, wait %.3f, GPU %.3f), %.0f MiB of VRAM\n", "dspine2", dsp2.ms_draft / (double) dsp2.rounds,
+                        (long long) dsp2.rounds, dsp2.ms_wait / (double) dsp2.rounds, dsp2.ms_gpu / (double) dsp2.rounds, (double) dsp2.vram_bytes() / 1048576.0);
         if (use_dsp2 && dsp2.exit_rounds > 0)
             std::printf("%-24s %lld rounds exited early, %.2f Tail steps skipped a round\n", "dspine2 tail exit",
                         (long long) dsp2.exit_rounds, (double) dsp2.exit_steps_skipped / (double) std::max<int64_t>(1, dsp2.rounds));

@@ -1415,12 +1415,25 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
             gemm_r_kernel<4, 1, 1><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, n_in, 1); check("gemm_r1"); return;
         }
         if (pf && ncols == 3 && n_in == 2048) { gemm_rp_kernel<4, 1, 4, 2, 3><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 3); check("gemm_rp3"); return; }
-        if (pf && ncols == 6 && n_in == 2048) { gemm_rp_kernel<4, 1, 4, 2, 6><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 6); check("gemm_rp6"); return; }
+        static const bool kpar_sm = [] { const char* v = std::getenv("STRATA_DSP2_KPAR"); return v != nullptr && v[0] == '1'; }();
+        if (pf && ncols == 6 && n_in == 2048) {
+            if (kpar_sm && rows <= 1536) { gemm_rp_kpar_kernel<1, 4, 4, 1, 6><<<rows, 128, 0, st>>>(segs, xqp, xd, 6); check("gemm_rp6_kp"); return; }
+            gemm_rp_kernel<4, 1, 4, 2, 6><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 6); check("gemm_rp6"); return;
+        }
         if (pf && ncols == 7) {
             if (n_in == 512)   { gemm_rp_kernel<4, 1, 1, 1, 7><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 7); check("gemm_rp7"); return; }
-            if (n_in == 1024)  { gemm_rp_kernel<4, 1, 2, 2, 7><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 7); check("gemm_rp7"); return; }
-            if (n_in == 2048)  { gemm_rp_kernel<4, 1, 4, 2, 7><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 7); check("gemm_rp7"); return; }
-            if (n_in == 4096)  { gemm_rp_kernel<4, 1, 8, 2, 7><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 7); check("gemm_rp7"); return; }
+            if (n_in == 1024)  {
+                if (kpar_sm && rows <= 2048) { gemm_rp_kpar_kernel<1, 2, 2, 1, 7><<<rows, 64, 0, st>>>(segs, xqp, xd, 7); check("gemm_rp7_kp"); return; }
+                gemm_rp_kernel<4, 1, 2, 2, 7><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 7); check("gemm_rp7"); return;
+            }
+            if (n_in == 2048)  {
+                if (kpar_sm && rows <= 1536) { gemm_rp_kpar_kernel<1, 4, 4, 1, 7><<<rows, 128, 0, st>>>(segs, xqp, xd, 7); check("gemm_rp7_kp"); return; }
+                gemm_rp_kernel<4, 1, 4, 2, 7><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 7); check("gemm_rp7"); return;
+            }
+            if (n_in == 4096)  {
+                if (kpar_sm && rows <= 2048) { gemm_rp_kpar_kernel<1, 4, 8, 2, 7><<<rows, 128, 0, st>>>(segs, xqp, xd, 7); check("gemm_rp7_kp"); return; }
+                gemm_rp_kernel<4, 1, 8, 2, 7><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 7); check("gemm_rp7"); return;
+            }
             if (n_in == 6144) {
                 if (rows <= 2048) { gemm_rp_kpar_kernel<1, 4, 12, 3, 7><<<rows, 128, 0, st>>>(segs, xqp, xd, 7); check("gemm_rp7_kp"); return; }
                 gemm_rp_kernel<4, 1, 12, DF2_PF6144, 7><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 7); check("gemm_rp7"); return;
