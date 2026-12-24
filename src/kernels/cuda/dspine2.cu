@@ -2977,8 +2977,8 @@ __global__ void __launch_bounds__(32) wait_seq_kernel(int32_t* __restrict__ d_se
     }
 }
 
-// Fused 11-block commit_verify inside the draft graph: blocks 0..5 = commit_states, blocks 6..10 = normalize_qsa_slots.
-// d_meta_commit4: [0]=do_commit, [1]=n_commit, [2]=new_seq_len, [3]=qsa_k_raw.
+// Fused 13-block vectorized commit_verify inside the draft graph:
+// blk 0 = h_prev, blk 1 = bnd34 + bnd_valid, blk 2 = bnd38, blk 3..7 = aux[0..4], blk 8..12 = normalize_qsa_slots[0..4].
 __global__ void __launch_bounds__(256) commit_verify_dev_kernel(const float* __restrict__ head_mixed,
                                                                 const float* __restrict__ tap_dev,
                                                                 int n_taps, int aux_slot0, int bnd34_slot, int bnd38_slot,
@@ -3000,72 +3000,71 @@ __global__ void __launch_bounds__(256) commit_verify_dev_kernel(const float* __r
     const int k_raw = mc[3];
     const int blk = blockIdx.x;
     const int tid = threadIdx.x;
-    constexpr int D = 2048;
+    constexpr int D = 2048, D4 = D / 4;  // 512 float4s -> 2 float4s per thread!
     const int last = n_commit - 1;
+    const size_t tap_stride4 = (size_t) n_taps * D4;
 
-    if (blk < 6) {
-        const size_t tap_stride = (size_t) n_taps * D;
-        if (blk >= 1) {
-            const int tap = blk - 1;
-            const float* src = tap_dev + (size_t) last * tap_stride + (size_t) (aux_slot0 + tap) * D;
-            float* dst = aux_prev_out + (size_t) tap * D;
-            for (int d = tid; d < D; d += 256) dst[d] = src[d];
-            return;
-        }
+    if (blk == 0) {
         if (head_mixed != nullptr) {
-            const float* hsrc = head_mixed + (size_t) last * D;
-            for (int d = tid; d < D; d += 256) h_prev_out[d] = hsrc[d];
+            const float4* hsrc = reinterpret_cast<const float4*>(head_mixed) + (size_t) last * D4;
+            float4* hdst = reinterpret_cast<float4*>(h_prev_out);
+            hdst[tid] = hsrc[tid];
+            hdst[tid + 256] = hsrc[tid + 256];
         }
-        const uint8_t old_bv1 = bnd_valid_out[1];
-        const uint8_t old_bv2 = bnd_valid_out[2];
-        uint8_t nbv0 = 0, nbv1 = 0, nbv2 = 0;
+        return;
+    }
+    if (blk == 1 || blk == 2) {
+        const bool is34 = (blk == 1);
+        const int bslot = is34 ? bnd34_slot : bnd38_slot;
+        float4* bout = reinterpret_cast<float4*>(is34 ? bnd34_out : bnd38_out);
+        const float4* t4 = reinterpret_cast<const float4*>(tap_dev);
         if (n_commit == 1) {
-            for (int d = tid; d < D; d += 256) {
-                const float o34_1 = bnd34_out[1 * D + d], o34_2 = bnd34_out[2 * D + d];
-                const float o38_1 = bnd38_out[1 * D + d], o38_2 = bnd38_out[2 * D + d];
-                bnd34_out[0 * D + d] = o34_1;
-                bnd34_out[1 * D + d] = o34_2;
-                bnd34_out[2 * D + d] = tap_dev[(size_t) bnd34_slot * D + d];
-                bnd38_out[0 * D + d] = o38_1;
-                bnd38_out[1 * D + d] = o38_2;
-                bnd38_out[2 * D + d] = tap_dev[(size_t) bnd38_slot * D + d];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int d = tid + j * 256;
+                const float4 o1 = bout[1 * D4 + d], o2 = bout[2 * D4 + d];
+                bout[0 * D4 + d] = o1;
+                bout[1 * D4 + d] = o2;
+                bout[2 * D4 + d] = t4[(size_t) bslot * D4 + d];
             }
-            nbv0 = (old_bv1 && new_seq_len >= 3) ? 1 : 0;
-            nbv1 = (old_bv2 && new_seq_len >= 2) ? 1 : 0;
-            nbv2 = (new_seq_len >= 1) ? 1 : 0;
         } else if (n_commit == 2) {
-            for (int d = tid; d < D; d += 256) {
-                const float o34_2 = bnd34_out[2 * D + d], o38_2 = bnd38_out[2 * D + d];
-                bnd34_out[0 * D + d] = o34_2;
-                bnd34_out[1 * D + d] = tap_dev[0 * tap_stride + (size_t) bnd34_slot * D + d];
-                bnd34_out[2 * D + d] = tap_dev[1 * tap_stride + (size_t) bnd34_slot * D + d];
-                bnd38_out[0 * D + d] = o38_2;
-                bnd38_out[1 * D + d] = tap_dev[0 * tap_stride + (size_t) bnd38_slot * D + d];
-                bnd38_out[2 * D + d] = tap_dev[1 * tap_stride + (size_t) bnd38_slot * D + d];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int d = tid + j * 256;
+                const float4 o2 = bout[2 * D4 + d];
+                bout[0 * D4 + d] = o2;
+                bout[1 * D4 + d] = t4[0 * tap_stride4 + (size_t) bslot * D4 + d];
+                bout[2 * D4 + d] = t4[1 * tap_stride4 + (size_t) bslot * D4 + d];
             }
-            nbv0 = (old_bv2 && new_seq_len >= 3) ? 1 : 0;
-            nbv1 = (new_seq_len >= 2) ? 1 : 0;
-            nbv2 = (new_seq_len >= 1) ? 1 : 0;
         } else {
             const int r0 = last - 2, r1 = last - 1, r2 = last;
-            for (int d = tid; d < D; d += 256) {
-                bnd34_out[0 * D + d] = tap_dev[(size_t) r0 * tap_stride + (size_t) bnd34_slot * D + d];
-                bnd34_out[1 * D + d] = tap_dev[(size_t) r1 * tap_stride + (size_t) bnd34_slot * D + d];
-                bnd34_out[2 * D + d] = tap_dev[(size_t) r2 * tap_stride + (size_t) bnd34_slot * D + d];
-                bnd38_out[0 * D + d] = tap_dev[(size_t) r0 * tap_stride + (size_t) bnd38_slot * D + d];
-                bnd38_out[1 * D + d] = tap_dev[(size_t) r1 * tap_stride + (size_t) bnd38_slot * D + d];
-                bnd38_out[2 * D + d] = tap_dev[(size_t) r2 * tap_stride + (size_t) bnd38_slot * D + d];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int d = tid + j * 256;
+                bout[0 * D4 + d] = t4[(size_t) r0 * tap_stride4 + (size_t) bslot * D4 + d];
+                bout[1 * D4 + d] = t4[(size_t) r1 * tap_stride4 + (size_t) bslot * D4 + d];
+                bout[2 * D4 + d] = t4[(size_t) r2 * tap_stride4 + (size_t) bslot * D4 + d];
             }
-            nbv0 = (new_seq_len >= 3) ? 1 : 0;
-            nbv1 = (new_seq_len >= 2) ? 1 : 0;
-            nbv2 = (new_seq_len >= 1) ? 1 : 0;
         }
-        if (tid == 0) { bnd_valid_out[0] = nbv0; bnd_valid_out[1] = nbv1; bnd_valid_out[2] = nbv2; }
+        if (is34 && tid == 0) {
+            const uint8_t old_bv1 = bnd_valid_out[1], old_bv2 = bnd_valid_out[2];
+            bnd_valid_out[0] = ((n_commit == 1 ? old_bv1 : (n_commit == 2 ? old_bv2 : 1)) && new_seq_len >= 3) ? 1 : 0;
+            bnd_valid_out[1] = ((n_commit == 1 ? old_bv2 : 1) && new_seq_len >= 2) ? 1 : 0;
+            bnd_valid_out[2] = (new_seq_len >= 1) ? 1 : 0;
+        }
+        return;
+    }
+    if (blk < 8) {
+        const int tap = blk - 3;
+        const float4* src = reinterpret_cast<const float4*>(tap_dev) + (size_t) last * tap_stride4 + (size_t) (aux_slot0 + tap) * D4;
+        float4* dst = reinterpret_cast<float4*>(aux_prev_out) + (size_t) tap * D4;
+        dst[tid] = src[tid];
+        dst[tid + 256] = src[tid + 256];
         return;
     }
 
-    // Blocks 6..10: normalize_qsa_slots for layers 0..4
-    const int ql = blk - 6;
+    // Blocks 8..12: normalize_qsa_slots for layers 0..4
+    const int ql = blk - 8;
     int32_t* out = out_slots_5 + (size_t) ql * k_sel;
     const int L_c = (int) new_seq_len;
     if (L_c <= 0) {
@@ -3102,6 +3101,166 @@ __global__ void __launch_bounds__(256) commit_verify_dev_kernel(const float* __r
     __syncthreads();
     const int n_sp = n_sp_sh;
     for (int i = tid; i < w_loc; i += 256) out[n_sp + i] = tail_start + i;
+}
+
+__global__ void __launch_bounds__(256) gguf_extract_q4_0_tiled_kernel(int ty, const uint8_t* __restrict__ table,
+                                                                      size_t row_bytes, const int32_t* __restrict__ ids,
+                                                                      int n_rows, int V, int H,
+                                                                      uint8_t* __restrict__ out_qs,
+                                                                      __half* __restrict__ out_dpl) {
+    const int r = blockIdx.x;
+    if (r >= n_rows) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int tok = (ids != nullptr) ? ids[r] : r;
+    if (tok < 0) tok = 0;
+    if (tok >= V) tok = V - 1;
+    const uint8_t* src = table + (size_t) tok * row_bytes;
+    __shared__ float buf[2048];
+    __shared__ uint8_t qsh[8][32];
+    const int n_sb = H / 256;
+    for (int sb = warp; sb < n_sb; sb += 8) {
+        dq_superblock_warp(ty, src, sb, buf + sb * 256, lane);
+    }
+    __syncthreads();
+    const int nb = H / 32;
+    const int g = r >> 3, rr = r & 7;
+    for (int b = warp; b < nb; b += 8) {
+        const float v = buf[b * 32 + lane];
+        float maxv = v;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, maxv, o);
+            if (fabsf(ov) > fabsf(maxv)) maxv = ov;
+        }
+        const float d = maxv / -8.0f;
+        const float inv = (d != 0.0f) ? (1.0f / d) : 0.0f;
+        int q = (int) truncf(v * inv + 8.5f);
+        if (q < 0) q = 0;
+        if (q > 15) q = 15;
+        qsh[warp][lane] = (uint8_t) q;
+        __syncwarp();
+        const int st = b >> 4, bi = b & 15;
+        if (lane == 0) {
+            out_dpl[(size_t) g * 8 * nb + (size_t) st * 128 + rr * 16 + bi] = __float2half(d);
+        }
+        if (lane < 4) {
+            uint8_t* o = out_qs + (size_t) g * 8 * (H / 2) + (size_t) st * 2048 + rr * 256 + bi * 16;
+            const int k = lane;
+            o[k]      = (uint8_t) (qsh[warp][k]      | (qsh[warp][4 + k]  << 4));
+            o[4 + k]  = (uint8_t) (qsh[warp][8 + k]  | (qsh[warp][12 + k] << 4));
+            o[8 + k]  = (uint8_t) (qsh[warp][16 + k] | (qsh[warp][20 + k] << 4));
+            o[12 + k] = (uint8_t) (qsh[warp][24 + k] | (qsh[warp][28 + k] << 4));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) qsp_assemble_rms_quant_kernel(const float* __restrict__ raw_e_a,
+                                                                     const float* __restrict__ e_pred,
+                                                                     const float* __restrict__ emb_norm,
+                                                                     float* __restrict__ e_in_7,
+                                                                     float* __restrict__ en_7,
+                                                                     float eps,
+                                                                     int8_t* __restrict__ xq,
+                                                                     float* __restrict__ xd) { STRATA_KACQ();
+    const int r = blockIdx.x;  // 0..6
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    constexpr int D = 2048;
+    const float* src = (r == 0) ? raw_e_a : (e_pred + (size_t) (r - 1) * D);
+    float* ein_row = e_in_7 ? (e_in_7 + (size_t) r * D) : nullptr;
+    float* en_row  = en_7   ? (en_7   + (size_t) r * D) : nullptr;
+    __shared__ float red[8];
+    float xv[8];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int i = (warp + j * 8) * 32 + lane;
+        const float v = src[i];
+        xv[j] = v;
+        if (ein_row) ein_row[i] = v;
+        ss = fmaf(v, v, ss);
+    }
+    ss = warp_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    float tot = 0.0f;
+    for (int w = 0; w < 8; ++w) tot += red[w];
+    const float inv = rsqrtf(tot / (float) D + eps);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int blk = warp + j * 8;
+        const int i = blk * 32 + lane;
+        const float nv = xv[j] * inv * emb_norm[i];
+        if (en_row) en_row[i] = nv;
+        dsp2_quant_block(nv, blk, r, D, xq, xd);
+    }
+}
+
+__global__ void __launch_bounds__(256) quant_rows_dup_kernel(const float* __restrict__ x, int K,
+                                                             int8_t* __restrict__ xq1, float* __restrict__ xd1,
+                                                             int8_t* __restrict__ xq2, float* __restrict__ xd2) { STRATA_KACQ();
+    const int blk = blockIdx.x * 8 + (threadIdx.x >> 5), col = blockIdx.y, lane = threadIdx.x & 31;
+    if (blk * 32 >= K) return;
+    const float v = x[(size_t) col * K + blk * 32 + lane];
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float d = amax / 127.0f;
+    const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+    const int8_t q = (int8_t) __float2int_rn(v * inv);
+    const size_t off = (size_t) col * K + blk * 32 + lane;
+    xq1[off] = q;
+    if (xq2) xq2[off] = q;
+    if (lane == 0) {
+        const size_t doff = (size_t) col * (K / 32) + blk;
+        xd1[doff] = d;
+        if (xd2) xd2[doff] = d;
+    }
+}
+
+struct Dsp2BatchQ4Mats {
+    const uint8_t* q[6];
+    const __half* d[6];
+    float* y[6];
+};
+
+template <int STEPS, int PF>
+__global__ void __launch_bounds__(128) gemv_batched_q4_kernel(Dsp2BatchQ4Mats bm, const int8_t* __restrict__ xq,
+                                                              const float* __restrict__ xd, int n_out) { STRATA_KACQ();
+    static_assert(STEPS % PF == 0, "whole prefetch groups");
+    constexpr int n_in = STEPS * 512, nb = n_in / 32;
+    const int b = blockIdx.y;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int wg = blockIdx.x * 4 + warp;
+    const int row0 = (wg >> 3) * 8, sub = wg & 7;
+    if (row0 + sub >= n_out) return;
+    const uint2* wq = reinterpret_cast<const uint2*>(bm.q[b] + (size_t) row0 * (n_in / 2)) + lane + sub * 32;
+    const __half* wd = bm.d[b] + (size_t) row0 * nb + (lane >> 1) + sub * 16;
+    const int4* xv = reinterpret_cast<const int4*>(xq + (size_t) b * n_in) + lane;
+    const float* xdb = xd + (size_t) b * nb + (lane >> 1);
+    float acc = 0.0f;
+#pragma unroll 1
+    for (int s0 = 0; s0 < STEPS; s0 += PF) {
+        uint2 w[PF];
+        float dw[PF];
+#pragma unroll
+        for (int p = 0; p < PF; ++p) {
+            w[p] = wq[(size_t) (s0 + p) * 256];
+            dw[p] = __half2float(wd[(size_t) (s0 + p) * 128]);
+        }
+#pragma unroll
+        for (int p = 0; p < PF; ++p) {
+            const int st = s0 + p;
+            const float xs = xdb[st * 16];
+            const int4 x = xv[st * 32];
+            int isum = STRATA_DP4A(dsp2_u4_to_i8(w[p].x), x.x, 0);
+            isum = STRATA_DP4A(dsp2_u4_to_i8(w[p].x >> 4), x.y, isum);
+            isum = STRATA_DP4A(dsp2_u4_to_i8(w[p].y), x.z, isum);
+            isum = STRATA_DP4A(dsp2_u4_to_i8(w[p].y >> 4), x.w, isum);
+            acc = fmaf(dw[p] * xs, (float) isum, acc);
+        }
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) bm.y[b][row0 + sub] = acc;
 }
 
 }  // namespace
@@ -3625,11 +3784,56 @@ void dsp2_commit_verify_dev(const float* head_mixed, const float* tap_dev, int n
                             float* h_prev_out, float* aux_prev_out,
                             float* bnd34_out, float* bnd38_out, uint8_t* bnd_valid_out,
                             int32_t* out_slots_5, int32_t* out_cnts_5, void* stream) {
-    commit_verify_dev_kernel<<<11, 256, 0, (cudaStream_t) stream>>>(
+    commit_verify_dev_kernel<<<13, 256, 0, (cudaStream_t) stream>>>(
         head_mixed, tap_dev, n_taps, aux_slot0, bnd34_slot, bnd38_slot,
         raw_sel_5, qsa_layer_stride, qsa_row_stride, k_sel, w_loc, d_meta_commit4,
         h_prev_out, aux_prev_out, bnd34_out, bnd38_out, bnd_valid_out, out_slots_5, out_cnts_5);
     check("dsp2_commit_verify_dev");
+}
+
+
+void dsp2_gemv_batched_q4(const void* const* w_ptrs, float* const* y_ptrs, int n_batch,
+                          const void* xq, const float* xd, int n_in, int n_out, void* stream) {
+    if (n_batch < 1 || n_batch > 6 || (n_in != 512 && n_in != 2048))
+        throw std::invalid_argument("dsp2_gemv_batched_q4: unsupported shape");
+    Dsp2BatchQ4Mats bm{};
+    for (int b = 0; b < n_batch; ++b) {
+        const auto* q = static_cast<const uint8_t*>(w_ptrs[b]);
+        bm.q[b] = q;
+        bm.d[b] = reinterpret_cast<const __half*>(q + (size_t) n_out * (n_in / 2));
+        bm.y[b] = y_ptrs[b];
+    }
+    const dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) n_batch);
+    if (n_in == 512) {
+        gemv_batched_q4_kernel<1, 1><<<grid, 128, 0, (cudaStream_t) stream>>>(bm, static_cast<const int8_t*>(xq), xd, n_out);
+    } else {
+        gemv_batched_q4_kernel<4, 4><<<grid, 128, 0, (cudaStream_t) stream>>>(bm, static_cast<const int8_t*>(xq), xd, n_out);
+    }
+    check("dsp2_gemv_batched_q4");
+}
+
+void dsp2_quant_rows_dup(const float* x, int K, int ncols, void* xq1, float* xd1,
+                         void* xq2_opt, float* xd2_opt, void* stream) {
+    quant_rows_dup_kernel<<<dim3((unsigned) ((K / 32 + 7) / 8), (unsigned) ncols), 256, 0, (cudaStream_t) stream>>>(
+        x, K, static_cast<int8_t*>(xq1), xd1, static_cast<int8_t*>(xq2_opt), xd2_opt);
+    check("dsp2_quant_rows_dup");
+}
+
+void dsp2_gguf_extract_q4_0_tiled(int gguf_type, const void* table, size_t row_bytes, const int32_t* ids_opt,
+                                  int n_rows, int V, int H, void* out_q4_tiled, void* stream) {
+    uint8_t* qs = static_cast<uint8_t*>(out_q4_tiled);
+    __half* dpl = reinterpret_cast<__half*>(qs + (size_t) n_rows * (H / 2));
+    gguf_extract_q4_0_tiled_kernel<<<(unsigned) n_rows, 256, 0, (cudaStream_t) stream>>>(
+        gguf_type, static_cast<const uint8_t*>(table), row_bytes, ids_opt, n_rows, V, H, qs, dpl);
+    check("dsp2_gguf_extract_q4_0_tiled");
+}
+
+void dsp2_qsp_assemble_rms_quant(const float* raw_e_a, const float* e_pred_6, const float* emb_norm,
+                                 float* e_in_7_opt, float* en_7_opt, float eps,
+                                 void* xq, float* xd, void* stream) {
+    qsp_assemble_rms_quant_kernel<<<7, 256, 0, (cudaStream_t) stream>>>(
+        raw_e_a, e_pred_6, emb_norm, e_in_7_opt, en_7_opt, eps, static_cast<int8_t*>(xq), xd);
+    check("dsp2_qsp_assemble_rms_quant");
 }
 
 }  // namespace strata::kernels

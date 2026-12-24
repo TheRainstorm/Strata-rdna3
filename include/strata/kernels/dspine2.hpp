@@ -34,6 +34,10 @@ void dsp2_silu_f32(const float* x, float* y, int n, void* stream);
 void dsp2_silu_quant(const float* x, int K, int rows, void* xq, float* xd, void* stream);
 void dsp2_gemv_batched_q8(const void* const* w_ptrs, float* const* y_ptrs, int n_batch,
                           const void* xq, const float* xd, int n_in, int n_out, void* stream);
+void dsp2_gemv_batched_q4(const void* const* w_ptrs, float* const* y_ptrs, int n_batch,
+                          const void* xq, const float* xd, int n_in, int n_out, void* stream);
+void dsp2_quant_rows_dup(const float* x, int K, int ncols, void* xq1, float* xd1,
+                         void* xq2_opt, float* xd2_opt, void* stream);
 void dsp2_add_f32(const float* a, const float* b, float* y, int n, void* stream);
 void dsp2_f32_to_bf16(const float* x, uint16_t* y, int64_t n, void* stream);
 void dsp2_rmsnorm_f32(const float* x, const float* w, float* y, int rows, int D, float eps, void* stream);
@@ -141,6 +145,9 @@ void dsp2_gguf_gather_row(int gguf_type, const void* table, size_t row_bytes, co
 // Extract `n_rows` rows (`ids[0..n_rows-1]`) from a GGUF-typed matrix into contiguous GGUF Q8_0 blocks (for bind()).
 void dsp2_gguf_extract_q8_0(int gguf_type, const void* table, size_t row_bytes, const int32_t* ids,
                             int n_rows, int V, int H, void* out_q8_0_blocks, void* stream);
+// Extract n_rows (ids[0..n_rows-1], or 0..n_rows-1 if ids==nullptr) directly into tiled Q4_0 (qs + dpl).
+void dsp2_gguf_extract_q4_0_tiled(int gguf_type, const void* table, size_t row_bytes, const int32_t* ids_opt,
+                                  int n_rows, int V, int H, void* out_q4_tiled, void* stream);
 
 // Extract `n_rows` rows (`ids[0..n_rows-1]`) from a GGUF-typed matrix into contiguous BF16 (for emb_core at bind()).
 void dsp2_gguf_extract_bf16(int gguf_type, const void* table, size_t row_bytes, const int32_t* ids,
@@ -160,6 +167,10 @@ void dsp2_qsp_dyn_emb_acc(int emb_type, const void* emb_table, size_t emb_row_by
                           float* e_pred_6x2048, int V, int H, void* stream);
 
 void dsp2_qsp_assemble_e7(const float* raw_e_a, const float* e_pred_6, float* e_in_7, void* stream);
+// Fused qsp_assemble_e7 + RMSNorm(emb_norm) + planar Q8 quantize (7 rows)
+void dsp2_qsp_assemble_rms_quant(const float* raw_e_a, const float* e_pred_6, const float* emb_norm,
+                                 float* e_in_7_opt, float* en_7_opt, float eps,
+                                 void* xq, float* xd, void* stream);
 
 void dsp2_qsp_spine7(const float* hn_shared_7x1024, const float* ctx_raw_7x512,
                      const float* en_shared_7x2048, const float* e_lat_7x512,

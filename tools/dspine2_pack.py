@@ -141,6 +141,21 @@ def _use_q4(name, quant_mode):
             if suf in ("q_proj", "k_proj", "v_proj") and li == 0:
                 return True
         return False
+    if quant_mode == "q4_mix2":
+        if name in ("ctx.proj", "si.down", "mtp.eh", "aux.down", "tail.gate_proj", "tail.up_proj"):
+            return True
+        if name.startswith("ctx.inject."):
+            return True
+        if name.startswith("l."):
+            parts = name.split(".")
+            li, suf = int(parts[1]), parts[2]
+            if suf in ("mlp_gate", "mlp_up", "mlp_down", "o_proj", "gdn_q_proj", "gdn_z_proj", "gdn_kv_proj", "gdn_out_proj"):
+                return True
+            if suf == "q_proj" and li >= 1:
+                return True
+            if suf in ("q_proj", "k_proj", "v_proj") and li == 0:
+                return True
+        return False
     if quant_mode == "q4_body":
         # Everything except tail.* and tiny gating/router/norm projections
         if name.startswith("tail."):

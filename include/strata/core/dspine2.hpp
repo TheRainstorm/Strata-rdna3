@@ -200,7 +200,9 @@ private:
     const float* gdn_state_38_ = nullptr;
 
     // Pre-extracted QSP core tables (8192 rows)
-    uint8_t* lm_core_q8_ = nullptr;      ///< tiled Q8_0 [8192, 2048] for df2_gemm (~17 MiB)
+    uint8_t* lm_core_q8_ = nullptr;      ///< tiled Q8_0 or Q4_0 [8192, 2048] (~17 or 9 MiB)
+    bool lm_core_is_q4_ = false;
+    uint8_t* p1_head_q4_ = nullptr;      ///< optional tiled Q4_0 Pass-1 prefix head (STRATA_DSP2_P1_Q4=1)
     uint16_t* emb_core_bf16_ = nullptr;  ///< BF16 [8192, 2048] (~32 MiB)
 
     // Persistent per-conversation drafter state (GPU)

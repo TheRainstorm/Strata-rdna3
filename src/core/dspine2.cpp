@@ -51,7 +51,7 @@ Dspine2Drafter::~Dspine2Drafter() {
     if (graph_exec_) cudaGraphExecDestroy(graph_exec_);
     auto fr = [](void* p) { if (p) cudaFree(p); };
     fr(blob_);
-    fr(lm_core_q8_); fr(emb_core_bf16_);
+    fr(lm_core_q8_); fr(emb_core_bf16_); fr(p1_head_q4_);
     fr(h_prev_); fr(aux_prev_); fr(bnd34_); fr(bnd38_); fr(bnd_valid_);
     fr(qsa_sel_slots_); fr(qsa_sel_cnts_);
     fr(d_meta_);
@@ -406,28 +406,34 @@ bool Dspine2Drafter::bind_raw(int emb_type, const void* emb_w, size_t emb_rb,
     gdn_state_34_ = gdn_state_34;
     gdn_state_38_ = gdn_state_38;
 
-    // Pre-extract QSP core_ids (8192 rows) for emb_core (BF16, 32 MiB) & lm_core (tiled Q8_0, 17 MiB)
+    // Pre-extract QSP core_ids (8192 rows) for emb_core (BF16, 32 MiB) & lm_core (tiled Q4_0 9 MiB or Q8_0 17 MiB)
     constexpr int K_CORE = 8192;
-    const size_t lm_q8_bytes = (size_t) K_CORE * (kH / 32) * 34;
+    const char* lq4 = std::getenv("STRATA_DSP2_LMCORE_Q4");
+    lm_core_is_q4_ = (lq4 == nullptr || lq4[0] != '0');
+    const size_t lm_bytes = (size_t) K_CORE * (kH / 32) * (lm_core_is_q4_ ? 18 : 34);
     const size_t emb_bf16_bytes = (size_t) K_CORE * kH * sizeof(uint16_t);
     uint8_t* tmp_q8 = nullptr;
     if (lm_core_q8_) { cudaFree(lm_core_q8_); lm_core_q8_ = nullptr; }
     if (emb_core_bf16_) { cudaFree(emb_core_bf16_); emb_core_bf16_ = nullptr; }
-    if (cudaMalloc((void**) &lm_core_q8_, lm_q8_bytes) != cudaSuccess ||
+    if (cudaMalloc((void**) &lm_core_q8_, lm_bytes) != cudaSuccess ||
         cudaMalloc((void**) &emb_core_bf16_, emb_bf16_bytes) != cudaSuccess ||
-        cudaMalloc((void**) &tmp_q8, lm_q8_bytes) != cudaSuccess) {
+        (!lm_core_is_q4_ && cudaMalloc((void**) &tmp_q8, lm_bytes) != cudaSuccess)) {
         if (tmp_q8) cudaFree(tmp_q8);
-        err = "dspine2: QSP core tables do not fit in VRAM (49 MiB)";
+        err = "dspine2: QSP core tables do not fit in VRAM";
         return false;
     }
-    vram_ += lm_q8_bytes + emb_bf16_bytes;
+    vram_ += lm_bytes + emb_bf16_bytes;
 
     const int32_t* d_core_ids = i32("qsp.core_ids");
-    kernels::dsp2_gguf_extract_q8_0(head_type_, head_w_, head_rb_, d_core_ids, K_CORE, vocab_, kH, tmp_q8, cs_);
-    kernels::df2_q8_tile(tmp_q8, lm_core_q8_, lm_core_q8_ + (size_t) K_CORE * kH, kH, (int64_t) K_CORE * kH / 32, cs_);
+    if (lm_core_is_q4_) {
+        kernels::dsp2_gguf_extract_q4_0_tiled(head_type_, head_w_, head_rb_, d_core_ids, K_CORE, vocab_, kH, lm_core_q8_, cs_);
+    } else {
+        kernels::dsp2_gguf_extract_q8_0(head_type_, head_w_, head_rb_, d_core_ids, K_CORE, vocab_, kH, tmp_q8, cs_);
+        kernels::df2_q8_tile(tmp_q8, lm_core_q8_, lm_core_q8_ + (size_t) K_CORE * kH, kH, (int64_t) K_CORE * kH / 32, cs_);
+    }
     kernels::dsp2_gguf_extract_bf16(emb_type_, emb_w_, emb_rb_, d_core_ids, K_CORE, vocab_, kH, emb_core_bf16_, cs_);
     const cudaError_t se = cudaStreamSynchronize(cs_);
-    cudaFree(tmp_q8);
+    if (tmp_q8) cudaFree(tmp_q8);
     if (se != cudaSuccess) {
         err = std::string("dspine2: QSP core extraction failed: ") + cudaGetErrorString(se);
         return false;
@@ -477,9 +483,26 @@ bool Dspine2Drafter::setup_p1_vocab(std::string& err) {
     if (const char* pf = std::getenv("STRATA_DSP2_P1_PREFIX"); pf != nullptr && pf[0] != '\0') {
         const int v = std::atoi(pf);
         if (v >= 32768 && v < vocab_) {
-            p1_prefix_ = v;
-            std::fprintf(stderr, "strata dspine2: in-place Pass-1 prefix head: %d/%d rows (0 MiB extra VRAM, 64-slot ctrl+extra ring)\n",
-                         p1_prefix_, vocab_);
+            p1_prefix_ = (v / 16) * 16;
+            const char* pq4 = std::getenv("STRATA_DSP2_P1_Q4");
+            if (pq4 != nullptr && pq4[0] == '1') {
+                const size_t q4_bytes = (size_t) p1_prefix_ * (kH / 32) * 18;
+                if (cudaMalloc((void**) &p1_head_q4_, q4_bytes) != cudaSuccess) {
+                    err = "dspine2: Q4_0 Pass-1 prefix head does not fit in VRAM";
+                    return false;
+                }
+                kernels::dsp2_gguf_extract_q4_0_tiled(head_type_, head_w_, head_rb_, nullptr, p1_prefix_, vocab_, kH, p1_head_q4_, cs_);
+                if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                    err = "dspine2: Q4_0 Pass-1 prefix head extract failed";
+                    return false;
+                }
+                vram_ += q4_bytes;
+                std::fprintf(stderr, "strata dspine2: Q4_0 tiled Pass-1 prefix head: %d/%d rows (%.1f MiB VRAM, 64-slot ctrl+extra ring)\n",
+                             p1_prefix_, vocab_, (double) q4_bytes / 1048576.0);
+            } else {
+                std::fprintf(stderr, "strata dspine2: in-place Pass-1 prefix head: %d/%d rows (0 MiB extra VRAM, 64-slot ctrl+extra ring)\n",
+                             p1_prefix_, vocab_);
+            }
             return true;
         }
     }
@@ -742,11 +765,13 @@ bool Dspine2Drafter::record_step(cudaStream_t cs, std::string& err, bool capture
         {
             const void* w_ptrs[5];
             float* y_ptrs[5];
+            const bool ctx_q4 = (find("ctx.inject.0").dtype == "q4_0");
             for (int li = 0; li < kLayers; ++li) {
                 w_ptrs[li] = blob_ + find("ctx.inject." + std::to_string(li)).off;
                 y_ptrs[li] = ctx_deltas_ + (size_t) li * kH;
             }
-            dsp2_gemv_batched_q8(w_ptrs, y_ptrs, kLayers, xqp_, xdp_, kH, kH, cs);
+            if (ctx_q4) dsp2_gemv_batched_q4(w_ptrs, y_ptrs, kLayers, xqp_, xdp_, kH, kH, cs);
+            else        dsp2_gemv_batched_q8(w_ptrs, y_ptrs, kLayers, xqp_, xdp_, kH, kH, cs);
         }
 
         // Fused quantize of hn_ into (xqp_, xdp_) ready for L0 aconv_proj!
@@ -773,12 +798,14 @@ bool Dspine2Drafter::record_step(cudaStream_t cs, std::string& err, bool capture
                 gemm({(q + "q_proj").c_str(), (q + "k_proj").c_str(), (q + "v_proj").c_str()},
                      {q_raw_, k_raw_, v_raw_}, 7, cs, xqp_, xdp_);
             } else {
-                uint8_t* xq_kv = static_cast<uint8_t*>(xqp_) + 7 * kH;
-                float*   xd_kv = xdp_ + 7 * (kH / 32);
+                uint8_t* xq_hq = static_cast<uint8_t*>(xqp_) + 20 * kH;
+                float*   xd_hq = xdp_ + 20 * (kH / 32);
+                uint8_t* xq_kv = static_cast<uint8_t*>(xqp_) + 30 * kH;
+                float*   xd_kv = xdp_ + 30 * (kH / 32);
                 dsp2_conv2_prep_steer(hn_, conv_dyn_, f32(q + "aconv_base"),
                                       qsp_q_steer_, steer_sc, hn_conv_, hq_in_, nullptr, cs,
-                                      xqp_, xdp_, xq_kv, xd_kv);
-                gemm({(q + "q_proj").c_str()}, {q_raw_}, 7, cs, xqp_, xdp_);
+                                      xq_hq, xd_hq, xq_kv, xd_kv);
+                gemm({(q + "q_proj").c_str()}, {q_raw_}, 7, cs, xq_hq, xd_hq);
                 gemm({(q + "k_proj").c_str(), (q + "v_proj").c_str()}, {k_raw_, v_raw_}, 7, cs, xq_kv, xd_kv);
             }
 
@@ -808,21 +835,22 @@ bool Dspine2Drafter::record_step(cudaStream_t cs, std::string& err, bool capture
 
                 float* gdn_q_all  = p1_logits_;
                 float* gdn_kv_all = p1_logits_ + 10 * 2048;
-                uint8_t* xq3 = static_cast<uint8_t*>(xqp_) + 3 * kH;
-                float*   xd3 = xdp_ + 3 * (kH / 32);
+                uint8_t* xq_bq = static_cast<uint8_t*>(xqp_) + 17 * kH;
+                float*   xd_bq = xdp_ + 17 * (kH / 32);
+                uint8_t* xq_bk = static_cast<uint8_t*>(xqp_) + 27 * kH;
+                float*   xd_bk = xdp_ + 27 * (kH / 32);
+                uint8_t* xq_hn = static_cast<uint8_t*>(xqp_) + 30 * kH;
+                float*   xd_hn = xdp_ + 30 * (kH / 32);
 
-                df2_quant_rows(bnd_src, kH, 3, xqp_, xdp_, cs);
-                df2_quant_rows(has_steer ? hq_in_ : hn_conv_, kH, 7, xq3, xd3, cs);
-                gemm({(q + "gdn_q_proj").c_str()}, {gdn_q_all}, 10, cs, xqp_, xdp_);
-
-                df2_quant_rows(hn_conv_, kH, 7, xq3, xd3, cs);
+                dsp2_quant_rows_dup(bnd_src, kH, 3, xq_bq, xd_bq, is_wy ? xq_bk : nullptr, is_wy ? xd_bk : nullptr, cs);
+                gemm({(q + "gdn_q_proj").c_str()}, {gdn_q_all}, 10, cs, xq_bq, xd_bq);
                 if (!is_wy) {
                     gemm({(q + "gdn_z_proj").c_str(), (q + "cg_h_down").c_str()},
-                         {gdn_z_d_, cg_h_down_}, 7, cs, xq3, xd3);
+                         {gdn_z_d_, cg_h_down_}, 7, cs, xq_hn, xd_hn);
                 } else {
-                    gemm({(q + "gdn_kv_proj").c_str()}, {gdn_kv_all}, 10, cs, xqp_, xdp_);
+                    gemm({(q + "gdn_kv_proj").c_str()}, {gdn_kv_all}, 10, cs, xq_bk, xd_bk);
                     gemm({(q + "gdn_z_proj").c_str(), (q + "gdn_ab_proj").c_str(), (q + "cg_h_down").c_str()},
-                         {gdn_z_d_, gdn_ab_d_, cg_h_down_}, 7, cs, xq3, xd3);
+                         {gdn_z_d_, gdn_ab_d_, cg_h_down_}, 7, cs, xq_hn, xd_hn);
                 }
                 pend(3);
 
@@ -861,7 +889,9 @@ bool Dspine2Drafter::record_step(cudaStream_t cs, std::string& err, bool capture
             const bool is_last = (li == kLayers - 1);
             dsp2_conv2_finish_add_rmsnorm(mlp_out_, conv_dyn_, f32(q + "mconv_base"), h_,
                                           is_last ? f32("norm.weight") : nullptr,
-                                          h_, is_last ? hn_ : nullptr, eps_, cs);
+                                          h_, is_last ? hn_ : nullptr, eps_, cs,
+                                          (is_last && p1_head_q4_ != nullptr) ? xqp_ : nullptr,
+                                          (is_last && p1_head_q4_ != nullptr) ? xdp_ : nullptr);
             pend(5);
 
             // 2D. Inter-layer QSP-Bridge Hop (li = 0..3)
@@ -874,12 +904,17 @@ bool Dspine2Drafter::record_step(cudaStream_t cs, std::string& err, bool capture
                 dsp2_bf16_gemm(bf16(qh + "read_up"), qsp_read_gd_, qsp_hq_n_, 384, kH, 6, /*swiglu=*/2, /*add=*/true, cs);
 
                 df2_quant_rows(qsp_hq_n_, kH, 6, xqp_, xdp_, cs);
-                // Core logits (8192) + cluster router (1024) in ONE fused launch!
-                Df2Mat qsp_mats[2] = {
-                    Df2Mat{lm_core_q8_, qsp_logits_core_, 8192},
-                    mat(qh + "router", qsp_c_logits_),
-                };
-                df2_gemm(qsp_mats, 2, xqp_, xdp_, kH, 6, cs);
+                if (lm_core_is_q4_) {
+                    Df2Mat m_core{lm_core_q8_, qsp_logits_core_, 8192};
+                    dsp2_gemm_q4(&m_core, 1, xqp_, xdp_, kH, 6, cs);
+                    gemm({(qh + "router").c_str()}, {qsp_c_logits_}, 6, cs, xqp_, xdp_);
+                } else {
+                    Df2Mat qsp_mats[2] = {
+                        Df2Mat{lm_core_q8_, qsp_logits_core_, 8192},
+                        mat(qh + "router", qsp_c_logits_),
+                    };
+                    df2_gemm(qsp_mats, 2, xqp_, xdp_, kH, 6, cs);
+                }
 
                 dsp2_qsp_top2_clusters(qsp_c_logits_, i32("qsp.cluster_token_ids"), u8("qsp.cluster_is_novel"),
                                        qsp_dyn_ids_, qsp_dyn_nov_, cs);
@@ -891,11 +926,9 @@ bool Dspine2Drafter::record_step(cudaStream_t cs, std::string& err, bool capture
                 dsp2_qsp_softmax(qsp_logits_core_, qsp_logits_dyn_, betas_[li], qsp_p_core_, qsp_p_dyn_, cs);
                 dsp2_qsp_core_emb(qsp_p_core_, emb_core_bf16_, qsp_act_cnt_, qsp_act_idx_, qsp_act_p_, qsp_e_pred_, cs);
                 dsp2_qsp_dyn_emb_acc(emb_type_, emb_w_, emb_rb_, qsp_p_dyn_, qsp_dyn_ids_, qsp_e_pred_, vocab_, kH, cs);
-                dsp2_qsp_assemble_e7(raw_e_a_, qsp_e_pred_, qsp_e_in_7_, cs);
                 pend(8);
-
-                // Project en_7 (7 rows) -> en_shared (2048) + e_lat (512)
-                df2_rms_quant(qsp_e_in_7_, f32(qh + "emb_norm"), qsp_en_7_, 7, kH, eps_, xqp_, xdp_, cs);
+                dsp2_qsp_assemble_rms_quant(raw_e_a_, qsp_e_pred_, f32(qh + "emb_norm"),
+                                            (li == kLayers - 2) ? qsp_e_in_7_ : nullptr, nullptr, eps_, xqp_, xdp_, cs);
                 gemm({"qsp.w_en_shared", (qh + "steer_e").c_str()}, {qsp_en_shared_, qsp_e_lat_}, 7, cs, xqp_, xdp_);
 
                 // Project hn_7 (7 rows) -> hn_shared (1024) + ctx_raw (512)
@@ -932,14 +965,19 @@ bool Dspine2Drafter::record_step(cudaStream_t cs, std::string& err, bool capture
             err = "dspine2: BF16 native_mmvq not supported; pass Q8_0/Q5_K/Q6_K head";
             return false;
         }
-        native_quantize_q8_1(hn_, xq_head_, kH, kProposals, cs);
-        const void* p1_w = p1_head_ != nullptr ? (const void*) p1_head_ : head_w_;
         const int p1_v = p1_head_ != nullptr ? (int) n_p1_ : (p1_prefix_ > 0 ? p1_prefix_ : vocab_);
-        if (native_mmvq_il_supported(head_type_, kProposals, p1_v)) {
-            native_q8_1_interleave(xq_head_, xil_head_, kH, kProposals, cs);
-            native_mmvq_il(head_type_, p1_w, xq_head_, xil_head_, p1_logits_, kH, p1_v, kProposals, cs);
+        if (p1_head_q4_ != nullptr && !capture_dbg) {
+            Df2Mat m_p1{p1_head_q4_, p1_logits_, p1_v};
+            dsp2_gemm_q4(&m_p1, 1, xqp_, xdp_, kH, kProposals, cs);
         } else {
-            native_mmvq(head_type_, p1_w, xq_head_, p1_logits_, kH, p1_v, kProposals, cs);
+            native_quantize_q8_1(hn_, xq_head_, kH, kProposals, cs);
+            const void* p1_w = p1_head_ != nullptr ? (const void*) p1_head_ : head_w_;
+            if (native_mmvq_il_supported(head_type_, kProposals, p1_v)) {
+                native_q8_1_interleave(xq_head_, xil_head_, kH, kProposals, cs);
+                native_mmvq_il(head_type_, p1_w, xq_head_, xil_head_, p1_logits_, kH, p1_v, kProposals, cs);
+            } else {
+                native_mmvq(head_type_, p1_w, xq_head_, p1_logits_, kH, p1_v, kProposals, cs);
+            }
         }
         pend(10);
         if (p1_prefix_ > 0 && !capture_dbg) {
