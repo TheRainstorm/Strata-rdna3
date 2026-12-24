@@ -20,10 +20,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-MODES = ("auto", "mtp", "dflash2", "off")
+MODES = ("auto", "mtp", "dflash2", "dspine2", "off")
 DEFAULT_MODE = "auto"
-LABELS = {"auto": "Auto (recommended)", "mtp": "MTP", "dflash2": "DFlash2", "off": "Off"}
-DRAFTERS = ("mtp", "dflash2", "off")
+LABELS = {"auto": "Auto (recommended)", "mtp": "MTP", "dflash2": "DFlash2", "dspine2": "DSpine2", "off": "Off"}
+DRAFTERS = ("mtp", "dflash2", "dspine2", "off")
 
 # --------------------------------------------------------------------------------------------------- the suggestion table
 #
@@ -230,11 +230,17 @@ MTP_DIR_FLAGS = {"--mtp": True}
 
 
 def custom_pack(cfg: dict[str, Any] | None) -> Path | None:
-    """The DFlash2 pack the run config names itself (``"dflash2": {"pack": ...}``, ``"dflash2": "<path>"`` or ``"draft_model"``), else None."""
+    """The DFlash2/DSpine2 pack the run config names itself (``"dflash2"/"dspine2": {"pack": ...}`` or ``"draft_model"``), else None."""
     if not isinstance(cfg, dict):
         return None
+    asked = normalize(cfg.get("drafting"))
+    if asked == "dspine2":
+        block = cfg.get("dspine2")
+        raw: Any = block.get("pack") if isinstance(block, dict) else block if isinstance(block, str) else None
+        text = str(raw or cfg.get("draft_model") or "").strip()
+        return Path(text).expanduser() if text else None
     block = cfg.get("dflash2")
-    raw: Any = block.get("pack") if isinstance(block, dict) else block if isinstance(block, str) else None
+    raw = block.get("pack") if isinstance(block, dict) else block if isinstance(block, str) else None
     text = str(raw or cfg.get("draft_model") or "").strip()
     return Path(text).expanduser() if text else None
 
@@ -262,11 +268,11 @@ def _strip_table(args: list[Any], table: dict[str, bool]) -> list[str]:
 
 
 def apply_custom(cfg: dict[str, Any]) -> Decision | None:
-    """A config that names its own pack, with ``"drafting"`` dflash2 or auto: its arguments get that pack (in place) and the Decision says so; a
+    """A config that names its own pack, with ``"drafting"`` dflash2, dspine2, or auto: its arguments get that pack (in place) and the Decision says so; a
     named pack that is not there starts the MTP with NOT_DOWNLOADED.  None when the config names no pack or chose mtp / off (the usual rules then)."""
     pack = custom_pack(cfg)
     asked = normalize(cfg.get("drafting"))
-    if pack is None or asked not in ("dflash2", "auto"):
+    if pack is None or asked not in ("dflash2", "dspine2", "auto"):
         return None
     args = _strip_table(cfg.get("args") or [], CUSTOM_DRAFT_FLAGS)
     try:
@@ -276,6 +282,12 @@ def apply_custom(cfg: dict[str, Any]) -> Decision | None:
     if not here:
         cfg["args"] = args
         return Decision(asked, "mtp", NOT_DOWNLOADED)
+    if asked == "dspine2":
+        flags = ("--draft", "dspine2", "--draft-model", str(pack), "--draft-fallback", "none")
+        cfg["args"] = _strip_table(args, MTP_DIR_FLAGS) + list(flags)
+        if cfg.get("mtp") is False:
+            cfg["mtp"] = True
+        return Decision(asked, "dspine2", flags=flags)
     tap = custom_tap(cfg)
     flags = ("--draft", "dflash2", "--draft-model", str(pack), "--draft-fallback", "none") + (("--draft-tap", tap) if tap and tap != "output" else ())
     cfg["args"] = _strip_table(args, MTP_DIR_FLAGS) + list(flags)
@@ -308,7 +320,7 @@ def apply(cfg: dict[str, Any], *, klass: str, data_dir: str | Path | None = None
 
 # --------------------------------------------------------------------------------------------------- what the engine said
 
-_ON = re.compile(r"DFlash2 drafter on\b")
+_ON = re.compile(r"(DFlash2|DSpine2-b8) drafter on\b")
 
 
 def fallback_note(log_text: str) -> str:
@@ -354,9 +366,12 @@ def take_note() -> str:
 
 
 def engine_info(args: list[Any], log_text: str = "", note: str = "") -> dict[str, str]:
-    """The facts of one engine start for /metrics and the apps: ``drafting`` (mtp | dflash2 | off) and ``drafting_note`` (plain words, or "").
+    """The facts of one engine start for /metrics and the apps: ``drafting`` (mtp | dflash2 | dspine2 | off) and ``drafting_note`` (plain words, or "").
     The engine's own log wins over the choice: if it says it fell back, that is what ran."""
     items = [str(a) for a in args]
+    asked_dspine2 = any(items[i] == "--draft" and i + 1 < len(items) and items[i + 1] == "dspine2" for i in range(len(items)))
+    if asked_dspine2:
+        return {"drafting": "dspine2", "drafting_note": ""}
     asked_dflash2 = any(items[i] == "--draft" and i + 1 < len(items) and items[i + 1] == "dflash2" for i in range(len(items)))
     fell_back = fallback_note(log_text) if asked_dflash2 else ""
     if asked_dflash2 and not fell_back:

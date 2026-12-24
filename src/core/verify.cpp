@@ -943,6 +943,7 @@ Verifier::~Verifier() {
     if (d_spec_) cudaFree(d_spec_);
     if (tap_file_) std::fclose(tap_file_);
     if (tap_dev_) cudaFree(tap_dev_);
+    if (qsa_sel_5_) cudaFree(qsa_sel_5_);
     if (tap_scratch_) cudaFree(tap_scratch_);
     if (h_tap_) cudaFreeHost(h_tap_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
@@ -1178,6 +1179,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             std::fprintf(stderr, "strata: STRATA_TAP_FILE %s: %zu taps of %lld floats per row\n", tap_path, nt, (long long) N);
         }
         tap_on_ = true;
+    }
+    if (qsa_sel_cap_on_ && lb_ == 0 && le_ == g.n_layers) {
+        if (cudaMalloc((void**) &qsa_sel_5_, (size_t) 5 * (size_t) T * (size_t) cap_ * sizeof(int32_t)) != cudaSuccess) {
+            err = "verify: the DSpine2 QSA selection capture buffer could not be allocated";
+            return false;
+        }
+        cudaMemset(qsa_sel_5_, 0xFF, (size_t) 5 * (size_t) T * (size_t) cap_ * sizeof(int32_t));
     }
     if (bal_ != nullptr) {   // set_pcie_balance: four stamp words per (layer, group)
         if (!mapped((size_t) g.n_layers * 2 * 4 * 8, (void**) &h_bal_, (void**) &m_bal_)) {
@@ -2953,6 +2961,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 11, grp);
                 // KV streaming: the n selections' blocks resident (device-side, inside the graph)
                 qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs);
+                if (qsa_sel_5_ != nullptr && !batch_rec_ && qi >= 5 && qi < 10) {
+                    const int slot = (int) (qi - 5);
+                    cudaMemcpyAsync(qsa_sel_5_ + ((size_t) slot * (size_t) max_t_ + (size_t) tb) * (size_t) cap_,
+                                    sel_ + (size_t) tb * (size_t) cap_,
+                                    (size_t) n * (size_t) cap_ * sizeof(int32_t),
+                                    cudaMemcpyDeviceToDevice, cs);
+                }
                 stamp(l, 12, grp);
                 if (qbr) join(0);   // the query, for attention
                 const QsaAttnPools pools = qsa_attn_pools(st);

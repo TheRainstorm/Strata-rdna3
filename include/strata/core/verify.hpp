@@ -436,6 +436,13 @@ public:
     void set_taps(const std::vector<int>& layers, bool block_input = false) { tap_req_ = layers; tap_block_ = block_input; }
     const float* tap_dev() const { return tap_dev_; }
     bool tapping() const { return tap_on_; }
+    /// DSpine2 (before init): capture the last 5 QSA layers' (layers 23, 27, 31, 35, 39) selected cells
+    /// `[5][max_t][cap_]` and expose `head_mixed()` `[max_t][n_embd]` (post-final-norm input to lm_head).
+    void set_qsa_sel_capture(bool on) { qsa_sel_cap_on_ = on; }
+    const float* head_mixed_dev() const { return head_mixed_; }
+    const int32_t* qsa_sel_5_dev() const { return qsa_sel_5_; }
+    int64_t qsa_sel_cap() const { return cap_; }
+    int64_t qsa_sel_layer_stride() const { return (int64_t) max_t_ * cap_; }
 #if __has_include("strata/core/geometry_selected.hpp")
     /// [claude ms-20261214] G4b: batch windows tap their rows (block-input taps only), before their graphs are captured
     void set_batch_taps(bool on) { batch_taps_ = on; }
@@ -849,6 +856,8 @@ private:
     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;
     float* tail_snap_ = nullptr;                              // per QSA layer
     int32_t* sel_ = nullptr;
+    bool qsa_sel_cap_on_ = false;
+    int32_t* qsa_sel_5_ = nullptr;   ///< DSpine2: [5][max_t][cap_] selected cells for QSA layers 23,27,31,35,39
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;
     int32_t* plan_ = nullptr;                                     // device copy of the plan block

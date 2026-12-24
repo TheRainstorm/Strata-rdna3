@@ -89,6 +89,7 @@
 #include "strata/core/mtp.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/core/dflash2.hpp"
+#include "strata/core/dspine2.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/core/draft_cap.hpp"
 #endif
@@ -1475,7 +1476,7 @@ void usage() {
                  "                       (default) or one per stream (llama.cpp's MTP graph)\n"
                  "  --mtp-q4 all|proj|head  opt-in: the draft layer's projections and/or draft head as 4-bit copies\n"
                  "  --mtp-draft-vocab FILE  opt-in: the draft head's token subset (default <mtp>/draft_vocab.bin)\n"
-                 "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK (tools/dflash2_pack.py)\n"
+                 "  --draft mtp|dflash2|dspine2  the draft source (default mtp); dflash2/dspine2 need --draft-model PACK\n"
                  "                       and keeps the MTP layer loaded as the fallback (opt-in, Flash-Next, CUDA / HIP)\n"
                  "  --draft-tap output|block-input  which tensor of each target layer PACK reads (default output: the layer's completed output, the\n"
                  "                       mean of the hc streams, the Flash-Next packs; block-input: the next layer's input after its hyper-connection mix\n"
@@ -3504,8 +3505,8 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-draft-vocab") o.mtp_draft_vocab = next("--mtp-draft-vocab");
         else if (a == "--draft") {
             o.draft = next("--draft");
-            if (o.draft != "dflash2" && o.draft != "mtp") {
-                std::fprintf(stderr, "strata generate: --draft takes mtp or dflash2\n");
+            if (o.draft != "dflash2" && o.draft != "dspine2" && o.draft != "mtp") {
+                std::fprintf(stderr, "strata generate: --draft takes mtp, dflash2 or dspine2\n");
                 std::exit(2);
             }
         }
@@ -7049,6 +7050,10 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
     strata::core::Dflash2Drafter df2;   // --draft dflash2 (the CLI spec loop, and [claude] df2q4: the one-card --serve loop)
     bool use_df2 = false;
+    strata::core::Dspine2Drafter dsp2;  // --draft dspine2 (Qwen4-35B-A3B-DSpine2-b8, zero-draft-KV drafter)
+    bool use_dsp2 = false;
+    bool dsp2_solo = false;
+    bool dsp2_pf_cont = false;          // whether prefill chunks are continuing the same request's bnd34/38 ring
 #if __has_include("strata/core/geometry_selected.hpp")
     // [claude ms-20261214] G4b: the batch slots' DFlash2 drafters (Dflash2Drafter::clone_from: the solo drafter's pack, head and scratch;
     // their rings in the slot sessions' cache slots, G2-lite) and their taps buffers; one draft pass for all slots (draft_many)
@@ -7085,8 +7090,12 @@ int main(int argc, char** argv) {
         if (o.mtp_draft_vocab.empty() && !o.mtp.empty()) o.mtp_draft_vocab = o.mtp + "/draft_vocab.bin";   // --mtp DIR names the vocabulary only
         o.mtp.clear();
     }
+    if (o.draft == "dspine2" && (o.draft_fallback == "none" || o.mtp.empty())) {
+        dsp2_solo = true;
+        o.mtp.clear();
+    }
 #endif
-    if (!o.mtp.empty() || df2_solo) {
+    if (!o.mtp.empty() || df2_solo || dsp2_solo) {
         if (o.spec < 2) {
             std::fprintf(stderr, "strata generate: --mtp is ignored without --spec T (T >= 2)\n");
             o.mtp.clear();
@@ -7173,6 +7182,31 @@ int main(int argc, char** argv) {
         }
         if (df2_solo && !use_df2) {   // [claude] df2q4: nothing would draft (upstream ends the start the same way)
             std::fprintf(stderr, "strata generate: --draft-fallback none: DFlash2 did not start (see above) and no MTP layer is loaded\n");
+            return 1;
+        }
+        if (o.draft == "dspine2") {
+            const char* why = o.spec < 2 ? "it needs --spec 2 or more (recommended --spec 8)"
+                              : !native_pack ? "it needs a native pack (--native)"
+                              : o.pipeline_windows >= 2 ? "it does not support --pipeline-windows"
+                              : multi_gpu ? "DSpine2 currently supports single-GPU mode only"
+                              : o.draft_model.empty() ? "it needs --draft-model PACK (tools/dspine2_pack.py)" : nullptr;
+            if (why == nullptr) {
+                if (dsp2.load(o.draft_model, 0, err)) {
+                    use_dsp2 = true;
+                    if (o.spec > strata::core::Dspine2Drafter::kBlockSize) {
+                        std::fprintf(stderr, "strata generate: --draft dspine2: capping --spec from %d to 8 (block_size=8)\n", o.spec);
+                        o.spec = strata::core::Dspine2Drafter::kBlockSize;
+                    }
+                    if (o.draft_cap > 0 && o.draft_cap < o.spec) o.spec = o.draft_cap;
+                } else {
+                    std::fprintf(stderr, "strata generate: --draft dspine2: %s\n", err.c_str());
+                }
+            } else {
+                std::fprintf(stderr, "strata generate: --draft dspine2 is off: %s\n", why);
+            }
+        }
+        if (dsp2_solo && !use_dsp2) {
+            std::fprintf(stderr, "strata generate: --draft-fallback none: DSpine2 did not start (see above) and no MTP layer is loaded\n");
             return 1;
         }
 #endif
@@ -7522,6 +7556,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
                         if (use_df2 && native_head.loaded()) mtp_b += df2_head_bytes(native_head.row_bytes(), n_vocab);   // DFlash2's own draft head and logits
                         if (use_df2 && o.serve) mtp_b += (int64_t) 2048 * (int64_t) df2.tap_layers().size() * (int64_t) g.n_embd * 4;   // [claude] df2q4: serve's prompt tap staging
+                        if (use_dsp2) mtp_b += (int64_t) (96 << 20);   // DSpine2 QSP core tables (49 MiB) + small prompt/verify tap buffers
 #endif
                         if (stages.empty())
                             for (const auto& d : slot_mtp) mtp_b += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
@@ -7910,6 +7945,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes(native_head.row_bytes(), n_vocab);   // DFlash2's own draft head and logits, bound after this
         if (use_df2 && o.serve) mtp_bind += (int64_t) 2048 * (int64_t) df2.tap_layers().size() * (int64_t) g.n_embd * 4;   // [claude] df2q4: serve's prompt tap staging
+        if (use_dsp2) mtp_bind += (int64_t) (96 << 20);   // DSpine2 QSP core tables (49 MiB) + small tap buffers
 #endif
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
@@ -12723,6 +12759,10 @@ int main(int argc, char** argv) {
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && !tp_on) ver.set_taps(df2.tap_layers(), o.draft_tap_block);   // [claude] df2q4: the serve windows tap for the drafter (TP: tpv[1] below)
+        if (use_dsp2 && !tp_on) {
+            ver.set_taps(strata::core::Dspine2Drafter::tap_layers_block_input(), /*block_input=*/true);
+            ver.set_qsa_sel_capture(true);
+        }
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
@@ -12760,6 +12800,24 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: DFlash2 drafter on (%s, tap %s, graphs captured in %.0f ms), %s\n",
                              o.draft_model.c_str(), o.draft_tap_block ? "block-input" : "output", df2.ms_capture,
                              df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback");
+            }
+        }
+        if (use_dsp2 && !tp_on) {
+            std::string why_not;
+            if (!ver.tapping()) why_not = "the verifier cannot tap this layout";
+            else if (!dsp2.bind(strata::core::native_embed(), &native_head, &ss, &g, why_not) ||
+                     !sp.reserve_taps(7, 4, g.n_embd, why_not)) {
+                if (why_not.empty()) why_not = "DSpine2 did not bind";
+            }
+            if (!why_not.empty()) {
+                std::fprintf(stderr, "strata serve: --draft dspine2: %s; %s\n", why_not.c_str(),
+                             dsp2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP drafts instead");
+                if (dsp2_solo) return 1;
+                use_dsp2 = false;
+            } else {
+                std::fprintf(stderr, "strata serve: DSpine2-b8 drafter on (%s, k_cand=%d, %.0f MiB VRAM), %s\n",
+                             o.draft_model.c_str(), dsp2.k_cand(), (double) dsp2.vram_bytes() / 1048576.0,
+                             dsp2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback");
             }
         }
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -19184,6 +19242,18 @@ int main(int argc, char** argv) {
                         return true;
                     };
                 }
+            } else if (use_dsp2) {
+                dsp2.reset();
+                dsp2_pf_cont = false;
+                // Only need the last <= 3 prompt tokens before the final prompt token (which runs as first_window T=1)
+                const int64_t dsp_first = std::max<int64_t>(read_from, n - 4);
+                sp.set_taps(strata::core::Dspine2Drafter::tap_layers_block_input(), dsp_first, 4, /*block_input=*/true);
+                sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
+                    const bool ok = dsp2.commit_prefill(nullptr, taps, (int) rows, pos0 + rows,
+                                                        nullptr, 0, 0, 0, dsp2_pf_cont, nullptr, e);
+                    dsp2_pf_cont = true;
+                    return ok;
+                };
             } else if (sp.on_taps) {   // the drafter stopped (it refused a round): the prompt paths tap no more
                 sp.on_taps = nullptr;
                 sp.set_taps({}, 0, 0);
@@ -19416,6 +19486,12 @@ int main(int argc, char** argv) {
                     if (use_df2 && q + T > n - 2047) {   // [claude] df2q4: the window's taps into the drafter's ring (the last 2047 prompt rows)
                         if (!df2.context(df2v.tap_dev(), T, q, e)) return false;
                         df2.note_rows(win.data(), T, q);
+                    }
+                    if (use_dsp2 && q + T >= n - 4) {
+                        if (!dsp2.commit_verify(ver.head_mixed_dev(), ver.tap_dev(), T, q + T,
+                                                ver.qsa_sel_5_dev(), ver.qsa_sel_layer_stride(), ver.qsa_sel_cap(),
+                                                (int) std::min<int64_t>(q + T, ver.qsa_sel_cap()), ver.stream(), e)) return false;
+                        dsp2_pf_cont = true;
                     }
 #endif
                     q += T;
@@ -21037,7 +21113,7 @@ int main(int argc, char** argv) {
             auto merge_from = [&](int64_t a0, int64_t to) -> int64_t {
                 if (!admit_merge_first_env() || admit_slot < 0 || max_new != 1 || batch_mtp || pipe) return -1;
 #if defined(STRATA_HAVE_DFLASH2)
-                if (use_df2) return -1;   // [claude] df2q4: a DFlash2 round takes at most 8 committed rows (and --batch has no DFlash2)
+                if (use_df2 || use_dsp2) return -1;   // [claude] df2q4: a DFlash2/DSpine2 round takes at most 8 committed rows
 #endif
                 if (to != n - 1 || to == turn_at || to == root_at || to == message_at || to == pin_at) return -1;
                 if (!req_imgs.empty() || kvg.on || peer.valid() || remote_caches || remote_opt || fs_swap) return -1;
@@ -22163,12 +22239,14 @@ int main(int argc, char** argv) {
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
 #if defined(STRATA_HAVE_DFLASH2)
                 const bool df2_round = use_df2;   // [claude] df2q4: DFlash2 drafts this round (the MTP's chain rule does not apply)
+                const bool dsp2_round = use_dsp2;
 #else
                 constexpr bool df2_round = false;
+                constexpr bool dsp2_round = false;
 #endif
-                int T = use_mtp || df2_round ? S_mtp : 1;   // no drafter: one token a round unless a lookup draft fires
+                int T = use_mtp || df2_round || dsp2_round ? S_mtp : 1;   // no drafter: one token a round unless a lookup draft fires
                 policy.set_context(p);
-                if (use_mtp && spec_cost && !first_window && !df2_round) {
+                if (use_mtp && spec_cost && !first_window && !df2_round && !dsp2_round) {
                     T = std::clamp(chain_rows, 1, S_mtp);
                 } else if ((use_mtp || df2_round) && req_spec_min_p > 0.0) {
                     T = 1;
@@ -22656,10 +22734,31 @@ int main(int argc, char** argv) {
                 // commit, outv[a] is its row 0) - the drafts extend it on the device as the verify rows will
                 if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < cap_now())
                     mtp.set_draft_history(consumed.data(), (int64_t) consumed.size(), outv[(size_t) a]);
-                const bool draft_now = (use_mtp || df2_round) && !eos && produced_n < cap_now();
+                const bool draft_now = (use_mtp || df2_round || dsp2_round) && !eos && produced_n < cap_now();
                 bool drafted = true;
 #if defined(STRATA_HAVE_DFLASH2)
-                if (df2_round) {
+                if (dsp2_round) {
+                    const int64_t new_seq_len = p + a + 1;
+                    drafted = dsp2.commit_verify(ver.head_mixed_dev(), ver.tap_dev(), a + 1, new_seq_len,
+                                                 ver.qsa_sel_5_dev(), ver.qsa_sel_layer_stride(), ver.qsa_sel_cap(),
+                                                 (int) std::min<int64_t>(new_seq_len, ver.qsa_sel_cap()), ver.stream(), err);
+                    if (drafted && draft_now) {
+                        int32_t dd[strata::core::Dspine2Drafter::kProposals];
+                        drafted = dsp2.draft(outv[(size_t) a], new_seq_len, dd, ver.stream(), err);
+                        if (drafted) {
+                            for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dspine2Drafter::kProposals; ++i) {
+                                drafts[i] = dd[i];
+                                dprob[i] = 1.0f;
+                            }
+                        }
+                    }
+                    if (!drafted) {
+                        std::fprintf(stderr, "strata serve: --draft dspine2: %s; stopping drafter\n", err.c_str());
+                        err.clear();
+                        use_dsp2 = false;
+                        drafted = true;
+                    }
+                } else if (df2_round) {
                     // [claude] df2q4: the committed rows (window rows 0..a at p..p+a) into the ring, then the block for the next window from
                     // outv[a]; at the end of the request (no draft) the rows still go in, so the next turn of this conversation finds them
                     if (a + 1 > strata::core::Dflash2Drafter::kRows) {
@@ -23450,6 +23549,16 @@ int main(int argc, char** argv) {
             df2.reset();
             prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048, o.draft_tap_block);
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { return df2.context(taps, rows, pos0, e); };
+        } else if (use_dsp2) {
+            dsp2.reset();
+            dsp2_pf_cont = false;
+            prefill.set_taps(strata::core::Dspine2Drafter::tap_layers_block_input(), std::max<int64_t>(0, n_prompt - 4), 4, /*block_input=*/true);
+            prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
+                const bool ok = dsp2.commit_prefill(nullptr, taps, (int) rows, pos0 + rows,
+                                                    nullptr, 0, 0, 0, dsp2_pf_cont, nullptr, e);
+                dsp2_pf_cont = true;
+                return ok;
+            };
         }
 #endif
         if (!kvg_started) {   // the elastic K/V: every cell this run can reach (no loan)
@@ -23780,6 +23889,10 @@ int main(int argc, char** argv) {
         if (pcie_balance()) ver.set_pcie_balance(&drive.d.pcie_model);
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
+        if (use_dsp2) {
+            ver.set_taps(strata::core::Dspine2Drafter::tap_layers_block_input(), /*block_input=*/true);
+            ver.set_qsa_sel_capture(true);
+        }
 #endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -23811,6 +23924,20 @@ int main(int argc, char** argv) {
                                   df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback");
         if (df2_solo && !use_df2) {   // [claude] df2q4: the reason is printed above; there is no MTP to draft instead
             std::fprintf(stderr, "strata generate: --draft-fallback none: DFlash2 did not start and no MTP layer is loaded\n");
+            return 1;
+        }
+        if (use_dsp2 && !ver.tapping()) {
+            std::fprintf(stderr, "strata generate: --draft dspine2: the verifier keeps no taps here\n");
+            use_dsp2 = false;
+        }
+        if (use_dsp2 && !dsp2.bind(strata::core::native_embed(), &native_head, &ss, &g, err)) {
+            std::fprintf(stderr, "strata generate: --draft dspine2: %s\n", err.c_str());
+            use_dsp2 = false;
+        }
+        if (use_dsp2) std::fprintf(stderr, "strata generate: DSpine2-b8 drafter on (%s, k_cand=%d, %.0f MiB VRAM)\n",
+                                   o.draft_model.c_str(), dsp2.k_cand(), (double) dsp2.vram_bytes() / 1048576.0);
+        if (dsp2_solo && !use_dsp2) {
+            std::fprintf(stderr, "strata generate: --draft-fallback none: DSpine2 did not start and no MTP layer is loaded\n");
             return 1;
         }
 #endif
@@ -24162,13 +24289,26 @@ int main(int argc, char** argv) {
             }).detach();
         }
 #if defined(STRATA_HAVE_DFLASH2)
-        const bool draft_on = use_mtp || use_df2;   // [claude] df2q4: some drafter proposes (--draft-fallback none: DFlash2 alone)
+        const bool draft_on = use_mtp || use_df2 || use_dsp2;   // [claude] df2q4: some drafter proposes (--draft-fallback none: DFlash2/DSpine2 alone)
 #else
         const bool draft_on = use_mtp;
 #endif
-        // the next round's drafts after a commit: the MTP chain, or the DFlash2 block from the committed rows' taps
+        // the next round's drafts after a commit: the MTP chain, or the DFlash2/DSpine2 block from the committed rows' taps
         auto draft_next = [&](int T_, int a_) -> bool {
 #if defined(STRATA_HAVE_DFLASH2)
+            if (use_dsp2) {
+                const int64_t new_seq_len = p + a_ + 1;
+                if (!dsp2.commit_verify(ver.head_mixed_dev(), ver.tap_dev(), a_ + 1, new_seq_len,
+                                        ver.qsa_sel_5_dev(), ver.qsa_sel_layer_stride(), ver.qsa_sel_cap(),
+                                        (int) std::min<int64_t>(new_seq_len, ver.qsa_sel_cap()), ver.stream(), err)) return false;
+                int32_t dd[strata::core::Dspine2Drafter::kProposals];
+                if (!dsp2.draft(outv[(size_t) a_], new_seq_len, dd, ver.stream(), err)) return false;
+                for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dspine2Drafter::kProposals; ++i) {
+                    drafts[i] = dd[i];
+                    dprob[i] = 1.0f;
+                }
+                return true;
+            }
             if (use_df2) {
                 static const bool wait_commit_first = std::getenv("STRATA_DF2_WAITCOMMIT") != nullptr;   // measurement: no overlap with the async commit
                 if (wait_commit_first && !ver.wait_commit(err)) return false;
@@ -24504,7 +24644,10 @@ int main(int argc, char** argv) {
         }
         (void) pool_ms0;
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2 && df2.rounds > 0)
+        if (use_dsp2 && dsp2.rounds > 0)
+            std::printf("%-24s %.3f ms/round drafting (%lld rounds, GPU %.3f), %.0f MiB of VRAM\n", "dspine2", dsp2.ms_draft / (double) dsp2.rounds,
+                        (long long) dsp2.rounds, dsp2.ms_gpu / (double) dsp2.rounds, (double) dsp2.vram_bytes() / 1048576.0);
+        else if (use_df2 && df2.rounds > 0)
             std::printf("%-24s %.3f ms/round drafting (%lld rounds, GPU %.3f), %.0f MiB of VRAM\n", "dflash2", df2.ms_draft / (double) df2.rounds,
                         (long long) df2.rounds, df2.ms_gpu / (double) df2.rounds, (double) df2.vram_bytes() / 1048576.0);
         else

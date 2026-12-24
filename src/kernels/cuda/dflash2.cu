@@ -740,18 +740,18 @@ __global__ void __launch_bounds__(WARPS * 32) gemm8_kernel(Df2Segs segs, const i
 // layout, the same per-lane step order, the same lane reduction): the results are bitwise the same.
 // rows sub .. sub + R - 1 of the 8-row tile group at row0 of segment sg, all 8 columns; the sums go to sg.y (columns < ncols) and, when
 // vout != null, to vout[r * 8 + c] (every lane holds them after the butterfly)
-template <int R>
+template <int R, int NC = 8>
 __device__ __forceinline__ void gemm_r_rows(const Df2Seg& sg, int row0, int sub, int lane, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in,
                                             int ncols, float* vout) {
     const int nb = n_in / 32, steps = nb / 16;
     const int4* wq = reinterpret_cast<const int4*>(sg.q + (size_t) row0 * n_in) + lane + sub * 32;
     const __half* wd = sg.d + (size_t) row0 * nb + (lane >> 1) + sub * 16;
     const int4* xv = reinterpret_cast<const int4*>(xq) + lane;
-    float acc[R][8];
+    float acc[R][NC];
 #pragma unroll
     for (int r = 0; r < R; ++r)
 #pragma unroll
-        for (int c = 0; c < 8; ++c) acc[r][c] = 0.0f;
+        for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
 #pragma unroll 1
     for (int st = 0; st < steps; ++st) {
         int4 w[R];
@@ -761,11 +761,11 @@ __device__ __forceinline__ void gemm_r_rows(const Df2Seg& sg, int row0, int sub,
             w[r] = wq[(size_t) st * 256 + r * 32];
             dw[r] = __half2float(wd[(size_t) st * 128 + r * 16]);
         }
-        float xs[8];
+        float xs[NC];
 #pragma unroll
-        for (int c = 0; c < 8; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
+        for (int c = 0; c < NC; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
 #pragma unroll
-        for (int c = 0; c < 8; ++c) {
+        for (int c = 0; c < NC; ++c) {
             const int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
 #pragma unroll
             for (int r = 0; r < R; ++r) {
@@ -780,7 +780,7 @@ __device__ __forceinline__ void gemm_r_rows(const Df2Seg& sg, int row0, int sub,
 #pragma unroll
     for (int r = 0; r < R; ++r)
 #pragma unroll
-        for (int c = 0; c < 8; ++c) {
+        for (int c = 0; c < NC; ++c) {
             float v = acc[r][c];
             v += __shfl_xor_sync(0xffffffffu, v, 16);
             v += __shfl_xor_sync(0xffffffffu, v, 8);
@@ -788,11 +788,11 @@ __device__ __forceinline__ void gemm_r_rows(const Df2Seg& sg, int row0, int sub,
             v += __shfl_xor_sync(0xffffffffu, v, 2);
             v += __shfl_xor_sync(0xffffffffu, v, 1);
             if (lane == 0 && c < ncols) sg.y[(size_t) c * sg.n_out + row0 + sub + r] = v;
-            if (vout != nullptr && lane == 0) vout[r * 8 + c] = v;
+            if (vout != nullptr && lane == 0) vout[r * NC + c] = v;
         }
 }
 
-template <int WARPS, int R>
+template <int WARPS, int R, int NC = 8>
 __global__ void __launch_bounds__(WARPS * 32) gemm_r_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in, int ncols) { STRATA_KACQ();
     constexpr int PER = 8 / R;   // warps per 8-row group
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -801,7 +801,7 @@ __global__ void __launch_bounds__(WARPS * 32) gemm_r_kernel(Df2Segs segs, const 
     int si = 0;
     while (si + 1 < segs.n && row_g >= segs.s[si + 1].row0) ++si;
     const Df2Seg sg = segs.s[si];
-    gemm_r_rows<R>(sg, row_g - sg.row0, sub, lane, xq, xd, n_in, ncols, nullptr);
+    gemm_r_rows<R, NC>(sg, row_g - sg.row0, sub, lane, xq, xd, n_in, ncols, nullptr);
 }
 // [claude] q4dec3: gemm_r_rows with the step count a constant (STEPS = n_in / 512) and the weights (int4 + scale) of PF steps
 // loaded before the first of those steps' dot products (the #pragma unroll 1 loop waited on each step's 512-byte load in
@@ -810,7 +810,7 @@ __global__ void __launch_bounds__(WARPS * 32) gemm_r_kernel(Df2Segs segs, const 
 #ifndef DF2_PF6144
 #define DF2_PF6144 3
 #endif
-template <int R, int STEPS, int PF>
+template <int R, int STEPS, int PF, int NC = 8>
 __device__ __forceinline__ void gemm_rp_rows(const Df2Seg& sg, int row0, int sub, int lane, const int8_t* __restrict__ xq,
                                              const float* __restrict__ xd, int ncols) {
     static_assert(STEPS % PF == 0, "gemm_rp_rows: whole prefetch groups");
@@ -818,11 +818,11 @@ __device__ __forceinline__ void gemm_rp_rows(const Df2Seg& sg, int row0, int sub
     const int4* wq = reinterpret_cast<const int4*>(sg.q + (size_t) row0 * n_in) + lane + sub * 32;
     const __half* wd = sg.d + (size_t) row0 * nb + (lane >> 1) + sub * 16;
     const int4* xv = reinterpret_cast<const int4*>(xq) + lane;
-    float acc[R][8];
+    float acc[R][NC];
 #pragma unroll
     for (int r = 0; r < R; ++r)
 #pragma unroll
-        for (int c = 0; c < 8; ++c) acc[r][c] = 0.0f;
+        for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
 #pragma unroll 1
     for (int s0 = 0; s0 < STEPS; s0 += PF) {
         int4 w[PF][R];
@@ -837,11 +837,11 @@ __device__ __forceinline__ void gemm_rp_rows(const Df2Seg& sg, int row0, int sub
 #pragma unroll
         for (int p = 0; p < PF; ++p) {
             const int st = s0 + p;
-            float xs[8];
+            float xs[NC];
 #pragma unroll
-            for (int c = 0; c < 8; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
+            for (int c = 0; c < NC; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
 #pragma unroll
-            for (int c = 0; c < 8; ++c) {
+            for (int c = 0; c < NC; ++c) {
                 const int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
 #pragma unroll
                 for (int r = 0; r < R; ++r) {
@@ -857,7 +857,7 @@ __device__ __forceinline__ void gemm_rp_rows(const Df2Seg& sg, int row0, int sub
 #pragma unroll
     for (int r = 0; r < R; ++r)
 #pragma unroll
-        for (int c = 0; c < 8; ++c) {
+        for (int c = 0; c < NC; ++c) {
             float v = acc[r][c];
             v += __shfl_xor_sync(0xffffffffu, v, 16);
             v += __shfl_xor_sync(0xffffffffu, v, 8);
@@ -867,7 +867,7 @@ __device__ __forceinline__ void gemm_rp_rows(const Df2Seg& sg, int row0, int sub
             if (lane == 0 && c < ncols) sg.y[(size_t) c * sg.n_out + row0 + sub + r] = v;
         }
 }
-template <int WARPS, int R, int STEPS, int PF>
+template <int WARPS, int R, int STEPS, int PF, int NC = 8>
 __global__ void __launch_bounds__(WARPS * 32) gemm_rp_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int ncols) { STRATA_KACQ();
     constexpr int PER = 8 / R;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -876,7 +876,73 @@ __global__ void __launch_bounds__(WARPS * 32) gemm_rp_kernel(Df2Segs segs, const
     int si = 0;
     while (si + 1 < segs.n && row_g >= segs.s[si + 1].row0) ++si;
     const Df2Seg sg = segs.s[si];
-    gemm_rp_rows<R, STEPS, PF>(sg, row_g - sg.row0, sub, lane, xq, xd, ncols);
+    gemm_rp_rows<R, STEPS, PF, NC>(sg, row_g - sg.row0, sub, lane, xq, xd, ncols);
+}
+
+// Intra-block Split-K: KPAR warps cooperate on 1 row (RGROUPS rows per block), reducing via LDS with zero atomics.
+template <int RGROUPS, int KPAR, int STEPS, int PF, int NC>
+__global__ void __launch_bounds__(RGROUPS * KPAR * 32) gemm_rp_kpar_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int ncols) { STRATA_KACQ();
+    static_assert(STEPS % KPAR == 0 && (STEPS / KPAR) % PF == 0, "gemm_rp_kpar_kernel: whole split-k/prefetch groups");
+    constexpr int n_in = STEPS * 512, nb = n_in / 32, STEPS_P = STEPS / KPAR;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int rg = warp / KPAR, kp = warp % KPAR;
+    const int row = blockIdx.x * RGROUPS + rg;
+    const int row_g = row & ~7, sub = row & 7;
+    int si = 0;
+    while (si + 1 < segs.n && row_g >= segs.s[si + 1].row0) ++si;
+    const Df2Seg sg = segs.s[si];
+    const int r0 = row_g - sg.row0;
+    const int4* wq = reinterpret_cast<const int4*>(sg.q + (size_t) r0 * n_in) + lane + sub * 32;
+    const __half* wd = sg.d + (size_t) r0 * nb + (lane >> 1) + sub * 16;
+    const int4* xv = reinterpret_cast<const int4*>(xq) + lane;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    const int st_beg = kp * STEPS_P, st_end = st_beg + STEPS_P;
+#pragma unroll 1
+    for (int s0 = st_beg; s0 < st_end; s0 += PF) {
+        int4 w[PF];
+        float dw[PF];
+#pragma unroll
+        for (int p = 0; p < PF; ++p) {
+            w[p] = wq[(size_t) (s0 + p) * 256];
+            dw[p] = __half2float(wd[(size_t) (s0 + p) * 128]);
+        }
+#pragma unroll
+        for (int p = 0; p < PF; ++p) {
+            const int st = s0 + p;
+            float xs[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
+                int isum = STRATA_DP4A(w[p].x, x.x, 0);
+                isum = STRATA_DP4A(w[p].y, x.y, isum);
+                isum = STRATA_DP4A(w[p].z, x.z, isum);
+                isum = STRATA_DP4A(w[p].w, x.w, isum);
+                acc[c] = fmaf(dw[p] * xs[c], (float) isum, acc[c]);
+            }
+        }
+    }
+    __shared__ float smem[RGROUPS][KPAR][NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        float v = acc[c];
+        v += __shfl_xor_sync(0xffffffffu, v, 16);
+        v += __shfl_xor_sync(0xffffffffu, v, 8);
+        v += __shfl_xor_sync(0xffffffffu, v, 4);
+        v += __shfl_xor_sync(0xffffffffu, v, 2);
+        v += __shfl_xor_sync(0xffffffffu, v, 1);
+        if (lane == 0) smem[rg][kp][c] = v;
+    }
+    __syncthreads();
+    if (kp == 0 && lane < NC && lane < ncols) {
+        float tot = 0.0f;
+#pragma unroll
+        for (int k = 0; k < KPAR; ++k) tot += smem[rg][k][lane];
+        sg.y[(size_t) lane * sg.n_out + r0 + sub] = tot;
+    }
 }
 
 // quantize one 32-block of one row to the planar activation layout (a warp: lane = element)
@@ -1331,6 +1397,29 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         // [claude] q4dec3: the prefetching form at the drafter's widths (Qwen4: 2048/6144; Flash-Next: 4096 o_proj / 7680 down_proj).
         // STRATA_DF2_GEMM_PF=0: gemm_r_kernel as before
         static const bool pf = [] { const char* v = std::getenv("STRATA_DF2_GEMM_PF"); return v == nullptr || v[0] != '0'; }();
+        if (pf && ncols == 1) {
+            if (n_in == 512)   { gemm_rp_kernel<4, 1, 1, 1, 1><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 1); check("gemm_rp1"); return; }
+            if (n_in == 1024)  { gemm_rp_kernel<4, 1, 2, 2, 1><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 1); check("gemm_rp1"); return; }
+            if (n_in == 2048)  { gemm_rp_kernel<4, 1, 4, 4, 1><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 1); check("gemm_rp1"); return; }
+            if (n_in == 2560)  { gemm_rp_kernel<4, 1, 5, 5, 1><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 1); check("gemm_rp1"); return; }
+            if (n_in == 4096)  { gemm_rp_kernel<4, 1, 8, 4, 1><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 1); check("gemm_rp1"); return; }
+            if (n_in == 6144)  { gemm_rp_kernel<4, 1, 12, 4, 1><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 1); check("gemm_rp1"); return; }
+            if (n_in == 10240) { gemm_rp_kpar_kernel<1, 4, 20, 5, 1><<<rows, 128, 0, st>>>(segs, xqp, xd, 1); check("gemm_rp1_kp"); return; }
+            if (n_in == 12288) { gemm_rp_kpar_kernel<1, 6, 24, 4, 1><<<rows, 192, 0, st>>>(segs, xqp, xd, 1); check("gemm_rp1_kp"); return; }
+            gemm_r_kernel<4, 1, 1><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, n_in, 1); check("gemm_r1"); return;
+        }
+        if (pf && ncols == 3 && n_in == 2048) { gemm_rp_kernel<4, 1, 4, 2, 3><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 3); check("gemm_rp3"); return; }
+        if (pf && ncols == 6 && n_in == 2048) { gemm_rp_kernel<4, 1, 4, 2, 6><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 6); check("gemm_rp6"); return; }
+        if (pf && ncols == 7) {
+            if (n_in == 512)   { gemm_rp_kernel<4, 1, 1, 1, 7><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 7); check("gemm_rp7"); return; }
+            if (n_in == 1024)  { gemm_rp_kernel<4, 1, 2, 2, 7><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 7); check("gemm_rp7"); return; }
+            if (n_in == 2048)  { gemm_rp_kernel<4, 1, 4, 2, 7><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 7); check("gemm_rp7"); return; }
+            if (n_in == 4096)  { gemm_rp_kernel<4, 1, 8, 2, 7><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 7); check("gemm_rp7"); return; }
+            if (n_in == 6144) {
+                if (rows <= 2048) { gemm_rp_kpar_kernel<1, 4, 12, 3, 7><<<rows, 128, 0, st>>>(segs, xqp, xd, 7); check("gemm_rp7_kp"); return; }
+                gemm_rp_kernel<4, 1, 12, DF2_PF6144, 7><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, 7); check("gemm_rp7"); return;
+            }
+        }
         if (pf && n_in == 2048) { gemm_rp_kernel<4, 1, 4, 2><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, ncols); check("gemm_rp"); return; }
         if (pf && n_in == 4096) { gemm_rp_kernel<4, 1, 8, 2><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, ncols); check("gemm_rp"); return; }
         if (pf && n_in == 6144) { gemm_rp_kernel<4, 1, 12, DF2_PF6144><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, ncols); check("gemm_rp"); return; }
