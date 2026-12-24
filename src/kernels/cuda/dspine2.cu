@@ -390,7 +390,9 @@ template <int ACT_MODE, bool ADD_Y, int NC>
 __global__ void __launch_bounds__(256) bf16_gemm_kernel(const uint16_t* __restrict__ w,
                                                         const float* __restrict__ x,
                                                         float* __restrict__ y,
-                                                        int n_in, int n_out) { STRATA_KACQ();
+                                                        int n_in, int n_out,
+                                                        const int32_t* __restrict__ stop) { STRATA_KACQ();
+    if (stop != nullptr && *stop != 0) return;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -1574,7 +1576,9 @@ __global__ void __launch_bounds__(256) head_gather_dot_q81_kernel(const uint8_t*
                                                                   const int32_t* __restrict__ ids,
                                                                   const uint8_t* __restrict__ mask_opt,
                                                                   float neg_fill, float* __restrict__ out_scores,
-                                                                  int K, int V, int H) { STRATA_KACQ();
+                                                                  int K, int V, int H,
+                                                            const int32_t* __restrict__ stop) { STRATA_KACQ();
+    if (stop != nullptr && *stop != 0) return;
     const int row = blockIdx.y;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int k = blockIdx.x * 8 + warp;
@@ -1685,7 +1689,9 @@ __global__ void __launch_bounds__(256) head_gather_dot_kernel(int head_type, con
                                                               const int32_t* __restrict__ ids,
                                                               const uint8_t* __restrict__ mask_opt,
                                                               float neg_fill, float* __restrict__ out_scores,
-                                                              int K, int V, int H) { STRATA_KACQ();
+                                                              int K, int V, int H,
+                                                            const int32_t* __restrict__ stop) { STRATA_KACQ();
+    if (stop != nullptr && *stop != 0) return;
     const int row = blockIdx.y;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int k = blockIdx.x * 8 + warp;
@@ -1717,10 +1723,16 @@ __global__ void __launch_bounds__(256) head_gather_dot_kernel(int head_type, con
 __global__ void __launch_bounds__(256) cand_argmax_kernel(const float* __restrict__ scores,
                                                           const int32_t* __restrict__ ids, int K,
                                                           int32_t* __restrict__ cur_tok_out,
-                                                          int32_t* __restrict__ out_slot) { STRATA_KACQ();
+                                                          int32_t* __restrict__ out_slot,
+                                                          float* __restrict__ out_prob,
+                                                          int32_t* __restrict__ exit_meta,
+                                                          int32_t* __restrict__ exit_nvalid, int step) { STRATA_KACQ();
+    // exit_meta (optional): [3] = early-exit threshold (float bits, <= 0 off), [4] = stop flag, [5] = running chain (float bits)
+    if (exit_meta != nullptr && exit_meta[4] != 0) return;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     __shared__ float wv[8];
     __shared__ int wi[8];
+    __shared__ float gmax;
     float bv = -1.0e30f;
     int bi = 0x7fffffff;
     for (int i = tid; i < K; i += 256) {
@@ -1743,6 +1755,36 @@ __global__ void __launch_bounds__(256) cand_argmax_kernel(const float* __restric
         const int32_t tok = (gi >= 0 && gi < K) ? ids[gi] : 0;
         if (cur_tok_out) *cur_tok_out = tok;
         if (out_slot) *out_slot = tok;
+        gmax = gv;
+    }
+    if (out_prob == nullptr) return;
+    // Draft confidence: softmax probability of the argmax over the K tail-rescored candidates
+    // (p = 1 / sum_i exp(s_i - max)), the same estimator DFlash2's selector reports.
+    __syncthreads();
+    const float mx = gmax;
+    float acc = 0.0f;
+    for (int i = tid; i < K; i += 256) acc += __expf(scores[i] - mx);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    __syncthreads();
+    if (lane == 0) wv[warp] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float sum = 0.0f;
+        for (int w = 0; w < 8; ++w) sum += wv[w];
+        const float pr = sum > 0.0f ? 1.0f / sum : 0.0f;
+        *out_prob = pr;
+        if (exit_meta != nullptr) {
+            const float thr = __int_as_float(exit_meta[3]);
+            if (thr > 0.0f) {
+                const float chain = __int_as_float(exit_meta[5]) * pr;
+                exit_meta[5] = __float_as_int(chain);
+                if (chain < thr) {   // the host's window ends at this draft: the later Tail steps are skipped
+                    exit_meta[4] = 1;
+                    if (exit_nvalid != nullptr) *exit_nvalid = step + 1;
+                }
+            }
+        }
     }
 }
 
@@ -2179,7 +2221,7 @@ __device__ __forceinline__ bool topk_better(float va, int ia, float vb, int ib) 
     return (va > vb) || (va == vb && ia < ib);
 }
 
-template <int K_TILE>
+template <int K_TILE, int PER = 4>
 __global__ void __launch_bounds__(256) vocab_topk_s1_kernel(const float* __restrict__ logits, int V,
                                                             int n_tiles, float* __restrict__ s1_v,
                                                             int32_t* __restrict__ s1_i) { STRATA_KACQ();
@@ -2191,11 +2233,11 @@ __global__ void __launch_bounds__(256) vocab_topk_s1_kernel(const float* __restr
     __shared__ int win_id;
 
     const float* lg = logits + (size_t) row * V;
-    float lv[4];
-    int li[4];
+    float lv[PER];
+    int li[PER];
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int idx = tile * 1024 + tid + k * 256;
+    for (int k = 0; k < PER; ++k) {
+        const int idx = tile * (256 * PER) + tid + k * 256;
         li[k] = idx;
         lv[k] = (idx < V) ? lg[idx] : -1.0e30f;
     }
@@ -2205,7 +2247,7 @@ __global__ void __launch_bounds__(256) vocab_topk_s1_kernel(const float* __restr
         float bv = -1.0e30f;
         int bi = 0x7fffffff;
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < PER; ++k) {
             if (topk_better(lv[k], li[k], bv, bi)) { bv = lv[k]; bi = li[k]; }
         }
 #pragma unroll
@@ -2228,7 +2270,7 @@ __global__ void __launch_bounds__(256) vocab_topk_s1_kernel(const float* __restr
         __syncthreads();
         const int chosen = win_id;
 #pragma unroll
-        for (int k = 0; k < 4; ++k) if (li[k] == chosen) lv[k] = -1.0e30f;
+        for (int k = 0; k < PER; ++k) if (li[k] == chosen) lv[k] = -1.0e30f;
     }
 }
 
@@ -2236,7 +2278,8 @@ template <int N>
 __global__ void __launch_bounds__(256) vocab_topk_s2_bitonic_kernel(const float* __restrict__ s1_v,
                                                                     const int32_t* __restrict__ s1_i,
                                                                     int n_cand_s1, int k_cand,
-                                                                    int32_t* __restrict__ out_ids) { STRATA_KACQ();
+                                                                    int32_t* __restrict__ out_ids,
+                                                                    const int32_t* __restrict__ idmap) { STRATA_KACQ();
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
     __shared__ float sv[N];
@@ -2272,7 +2315,7 @@ __global__ void __launch_bounds__(256) vocab_topk_s2_bitonic_kernel(const float*
     }
 
     int32_t* dst = out_ids + (size_t) row * k_cand;
-    for (int i = tid; i < k_cand; i += 256) dst[i] = si[i];
+    for (int i = tid; i < k_cand; i += 256) dst[i] = idmap != nullptr ? idmap[si[i]] : si[i];
 }
 
 // ============================================================================
@@ -2632,14 +2675,17 @@ __global__ void __launch_bounds__(256) normalize_qsa_slots_kernel(const int32_t*
 // Public Launch Wrappers
 // ============================================================================
 
+namespace { const int32_t* g_dsp2_stop = nullptr; }
+void dsp2_set_stop(const int32_t* stop) { g_dsp2_stop = stop; }
+
 void dsp2_bf16_gemm(const uint16_t* w_bf16, const float* x, float* y, int n_in, int n_out, int ncols,
                     int act_mode, bool add_to_y, void* stream) {
     const unsigned grid = (unsigned) ((n_out + 7) / 8);
     cudaStream_t cs = (cudaStream_t) stream;
     auto launch = [&]<int ACT, bool ADD>() {
-        if (ncols == 1)      bf16_gemm_kernel<ACT, ADD, 1><<<grid, 256, 0, cs>>>(w_bf16, x, y, n_in, n_out);
-        else if (ncols == 6) bf16_gemm_kernel<ACT, ADD, 6><<<grid, 256, 0, cs>>>(w_bf16, x, y, n_in, n_out);
-        else                 bf16_gemm_kernel<ACT, ADD, 7><<<grid, 256, 0, cs>>>(w_bf16, x, y, n_in, n_out);
+        if (ncols == 1)      bf16_gemm_kernel<ACT, ADD, 1><<<grid, 256, 0, cs>>>(w_bf16, x, y, n_in, n_out, g_dsp2_stop);
+        else if (ncols == 6) bf16_gemm_kernel<ACT, ADD, 6><<<grid, 256, 0, cs>>>(w_bf16, x, y, n_in, n_out, g_dsp2_stop);
+        else                 bf16_gemm_kernel<ACT, ADD, 7><<<grid, 256, 0, cs>>>(w_bf16, x, y, n_in, n_out, g_dsp2_stop);
     };
     if (act_mode == 0 && !add_to_y)      launch.template operator()<0, false>();
     else if (act_mode == 0 && add_to_y)  launch.template operator()<0, true>();
@@ -2859,24 +2905,26 @@ void dsp2_qsp_top2_clusters(const float* c_logits_6x1024, const int32_t* cluster
 void dsp2_head_gather_dot(int head_type, const void* head_w, size_t row_bytes,
                           const float* x, const float* x2_opt, const int32_t* ids, const uint8_t* mask_opt,
                           float neg_fill, float* out_scores, int n_rows, int K, int V, int H,
-                          int32_t* out_argmax_tok, int32_t* out_toks_slot, void* stream) {
+                          int32_t* out_argmax_tok, int32_t* out_toks_slot, void* stream, float* out_prob_slot,
+                          int32_t* exit_meta, int32_t* exit_nvalid, int step) {
     cudaStream_t cs = (cudaStream_t) stream;
     const dim3 grid((unsigned) ((K + 7) / 8), (unsigned) n_rows);
     const auto* hw = static_cast<const uint8_t*>(head_w);
     if (H == 2048 && head_type == 14) {
-        head_gather_dot_q81_kernel<14><<<grid, 256, 0, cs>>>(hw, row_bytes, x, x2_opt, ids, mask_opt, neg_fill, out_scores, K, V, H);
+        head_gather_dot_q81_kernel<14><<<grid, 256, 0, cs>>>(hw, row_bytes, x, x2_opt, ids, mask_opt, neg_fill, out_scores, K, V, H, g_dsp2_stop);
     } else if (H == 2048 && head_type == 13) {
-        head_gather_dot_q81_kernel<13><<<grid, 256, 0, cs>>>(hw, row_bytes, x, x2_opt, ids, mask_opt, neg_fill, out_scores, K, V, H);
+        head_gather_dot_q81_kernel<13><<<grid, 256, 0, cs>>>(hw, row_bytes, x, x2_opt, ids, mask_opt, neg_fill, out_scores, K, V, H, g_dsp2_stop);
     } else if (H == 2048 && head_type == 12) {
-        head_gather_dot_q81_kernel<12><<<grid, 256, 0, cs>>>(hw, row_bytes, x, x2_opt, ids, mask_opt, neg_fill, out_scores, K, V, H);
+        head_gather_dot_q81_kernel<12><<<grid, 256, 0, cs>>>(hw, row_bytes, x, x2_opt, ids, mask_opt, neg_fill, out_scores, K, V, H, g_dsp2_stop);
     } else if (H == 2048 && head_type == 8) {
-        head_gather_dot_q81_kernel<8><<<grid, 256, 0, cs>>>(hw, row_bytes, x, x2_opt, ids, mask_opt, neg_fill, out_scores, K, V, H);
+        head_gather_dot_q81_kernel<8><<<grid, 256, 0, cs>>>(hw, row_bytes, x, x2_opt, ids, mask_opt, neg_fill, out_scores, K, V, H, g_dsp2_stop);
     } else {
-        head_gather_dot_kernel<<<grid, 256, 0, cs>>>(head_type, hw, row_bytes, x, x2_opt, ids, mask_opt, neg_fill, out_scores, K, V, H);
+        head_gather_dot_kernel<<<grid, 256, 0, cs>>>(head_type, hw, row_bytes, x, x2_opt, ids, mask_opt, neg_fill, out_scores, K, V, H, g_dsp2_stop);
     }
     check("dsp2_head_gather_dot");
     if (out_argmax_tok != nullptr || out_toks_slot != nullptr) {
-        cand_argmax_kernel<<<1, 256, 0, cs>>>(out_scores, ids, K, out_argmax_tok, out_toks_slot);
+        cand_argmax_kernel<<<1, 256, 0, cs>>>(out_scores, ids, K, out_argmax_tok, out_toks_slot, out_prob_slot,
+                                              exit_meta, exit_nvalid, step);
         check("dsp2_cand_argmax");
     }
 }
@@ -2956,22 +3004,31 @@ void dsp2_qsp_rms_writeback(const float* h_in_7, const float* wproj_7, const flo
 }
 
 void dsp2_vocab_topk(const float* logits_7xV, int V, int k_cand,
-                     float* stage1_v, int32_t* stage1_i, int32_t* out_cand_ids_7xk, void* stream) {
+                     float* stage1_v, int32_t* stage1_i, int32_t* out_cand_ids_7xk, void* stream,
+                     const int32_t* idmap) {
     cudaStream_t cs = (cudaStream_t) stream;
-    const int n_tiles = (V + 1023) / 1024;
-    if (k_cand <= 512 && n_tiles * 4 <= 1024) {
-        const int n_cand_s1 = n_tiles * 4;
-        vocab_topk_s1_kernel<4><<<dim3(7, (unsigned) n_tiles), 256, 0, cs>>>(logits_7xV, V, n_tiles, stage1_v, stage1_i);
-        check("dsp2_vocab_topk_s1_4");
-        vocab_topk_s2_bitonic_kernel<1024><<<7, 256, 0, cs>>>(stage1_v, stage1_i, n_cand_s1, k_cand, out_cand_ids_7xk);
-        check("dsp2_vocab_topk_s2_1024");
-    } else {
-        const int n_cand_s1 = n_tiles * 8;
-        vocab_topk_s1_kernel<8><<<dim3(7, (unsigned) n_tiles), 256, 0, cs>>>(logits_7xV, V, n_tiles, stage1_v, stage1_i);
-        check("dsp2_vocab_topk_s1");
-        vocab_topk_s2_bitonic_kernel<2048><<<7, 256, 0, cs>>>(stage1_v, stage1_i, n_cand_s1, k_cand, out_cand_ids_7xk);
-        check("dsp2_vocab_topk_s2");
+    // Stage 1 keeps the K best of every tile of 256 * PER logits; stage 2 sorts them.  The first form whose stage-1
+    // pool holds k_cand: the whole vocabulary takes (4 per 1024) up to k_cand 972 and (8 per 1024) beyond, as before;
+    // a pruned Pass-1 head (~62K rows) takes smaller tiles.
+#define DSP2_TOPK(KT, PER, N)                                                                                         \
+    {                                                                                                                 \
+        const int n_tiles = (V + 256 * PER - 1) / (256 * PER);                                                        \
+        if (n_tiles * KT >= k_cand && n_tiles * KT <= N) {                                                            \
+            vocab_topk_s1_kernel<KT, PER><<<dim3(7, (unsigned) n_tiles), 256, 0, cs>>>(logits_7xV, V, n_tiles, stage1_v, stage1_i); \
+            check("dsp2_vocab_topk_s1");                                                                              \
+            vocab_topk_s2_bitonic_kernel<N><<<7, 256, 0, cs>>>(stage1_v, stage1_i, n_tiles * KT, k_cand, out_cand_ids_7xk, idmap); \
+            check("dsp2_vocab_topk_s2");                                                                              \
+            return;                                                                                                   \
+        }                                                                                                             \
     }
+    DSP2_TOPK(4, 4, 1024)
+    DSP2_TOPK(8, 4, 2048)
+    DSP2_TOPK(4, 2, 1024)
+    DSP2_TOPK(8, 2, 2048)
+    DSP2_TOPK(4, 1, 1024)
+    DSP2_TOPK(8, 1, 2048)
+#undef DSP2_TOPK
+    throw std::invalid_argument("dsp2_vocab_topk: no stage-1 form holds k_cand for this vocabulary");
 }
 
 void dsp2_tail_innov_prep(const int32_t* cur_tok, int emb_type, const void* emb_w, size_t emb_rb,

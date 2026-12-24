@@ -122,10 +122,16 @@ void dsp2_qsp_top2_clusters(const float* c_logits_6x1024, const int32_t* cluster
 
 // Universal quantized row gather-dot against NativeHead (supports Q5_K=13, Q6_K=14, Q8_0=8, Q4_K=12, BF16=30, F32=0).
 // If out_argmax_tok != nullptr (n_rows == 1), also writes argmax token to *out_argmax_tok and *out_toks_slot.
+// If out_prob_slot != nullptr, also writes the argmax's softmax probability over the K candidates.
 void dsp2_head_gather_dot(int head_type, const void* head_w, size_t row_bytes,
                           const float* x, const float* x2_opt, const int32_t* ids, const uint8_t* mask_opt,
                           float neg_fill, float* out_scores, int n_rows, int K, int V, int H,
-                          int32_t* out_argmax_tok, int32_t* out_toks_slot, void* stream);
+                          int32_t* out_argmax_tok, int32_t* out_toks_slot, void* stream,
+                          float* out_prob_slot = nullptr, int32_t* exit_meta = nullptr,
+                          int32_t* exit_nvalid = nullptr, int step = 0);
+// Tail early exit: dsp2_bf16_gemm / dsp2_head_gather_dot launches recorded while set read *stop on the device
+// and exit when it is non-zero.  nullptr (the default) turns it off.
+void dsp2_set_stop(const int32_t* stop);
 
 // Dequantize one row of NativeHead (or NativeEmbed) into f32[H] on device.
 void dsp2_gguf_gather_row(int gguf_type, const void* table, size_t row_bytes, const int32_t* tok_ptr,
@@ -167,8 +173,10 @@ void dsp2_qsp_rms_writeback(const float* h_in_7, const float* wproj_7, const flo
                             void* xq = nullptr, float* xd = nullptr);
 
 // ---- Stage 3: Pass-1 Full-Vocab Top-K (2-Stage Exact Top-K up to 1944)
+// idmap (optional, V entries): row -> token id (a pruned Pass-1 head's rows); the candidates come out as token ids.
 void dsp2_vocab_topk(const float* logits_7xV, int V, int k_cand,
-                     float* stage1_v, int32_t* stage1_i, int32_t* out_cand_ids_7xk, void* stream);
+                     float* stage1_v, int32_t* stage1_i, int32_t* out_cand_ids_7xk, void* stream,
+                     const int32_t* idmap = nullptr);
 
 // ---- Stage 4: 7-Step Causal Tail Corrector
 void dsp2_tail_innov_prep(const int32_t* cur_tok, int emb_type, const void* emb_w, size_t emb_rb,

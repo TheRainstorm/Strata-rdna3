@@ -69,7 +69,8 @@ public:
     /// Writes 7 greedy draft token IDs to `out_toks[0..6]`.
     /// If `wait_stream != nullptr`, waits on `wait_stream` (via GPU event) so target's async verify commit
     /// (`gdn_state` update) is guaranteed visible before CLSM-GDN reads it.
-    bool draft(int32_t anc_tok, int64_t anc_pos, int32_t* out_toks, cudaStream_t wait_stream, std::string& err);
+    bool draft(int32_t anc_tok, int64_t anc_pos, int32_t* out_toks, cudaStream_t wait_stream, std::string& err,
+               float* out_probs = nullptr);
 
     /// Standalone parity entry: load inputs directly into drafter state buffers, run forward, return checkpoints.
     bool run_parity(int32_t anc_tok, int32_t anc_pos, int32_t valid_prev,
@@ -89,6 +90,19 @@ public:
     uint64_t vram_bytes() const { return vram_; }
     int k_cand() const { return k_cand_; }
     void set_k_cand(int k) { if (k >= 16 && k <= 1944) k_cand_ = k; }
+    /// Tail early exit: once the running product of the drafts' probabilities falls below `c` (the --draft-conf window
+    /// rule) the remaining Tail steps are skipped on the device.  0 turns it off (all 7 drafts).
+    void set_exit_conf(float c) { exit_conf_ = c > 0.0f ? c : 0.0f; }
+    float exit_conf() const { return exit_conf_; }
+    /// Pruned Pass-1 head (STRATA_DSP2_VOCAB=file of int32 token ids, STRATA_DSP2_RING=N slots, default 2048): the
+    /// shortlist is drawn from the listed tokens + the control tokens + a ring of the latest context tokens outside the
+    /// list (as DFlash2's draft head).  The Tail still rescores the candidates against the whole head.
+    void note_tokens(const int32_t* tok, int64_t n);
+    void note_tokens(const int64_t* tok, int64_t n);
+    int64_t p1_rows() const { return p1_head_ ? n_p1_ : vocab_; }
+    int64_t ring_moved = 0;           ///< ring rows scattered into the pruned head
+    int64_t exit_rounds = 0;          ///< rounds the Tail exited early
+    int64_t exit_steps_skipped = 0;   ///< Tail steps skipped over those rounds
 
     // Timing / stats
     int64_t rounds = 0;
@@ -121,6 +135,15 @@ private:
               const void* xq, const float* xd) const;
 
     bool alloc(std::string& err);
+    bool setup_p1_vocab(std::string& err);
+    bool ring_flush(cudaStream_t s);
+    uint8_t* p1_head_ = nullptr;          ///< pruned Pass-1 head rows (n_p1_ x head_rb_), nullptr: the whole head
+    int32_t* dvocab_ = nullptr;           ///< row -> token id of p1_head_
+    int64_t n_p1_ = 0, p1_static_ = 0, ring_cap_ = 0, ring_next_ = 0;
+    std::vector<int32_t> slot_of_, slot_tok_, ring_pend_;
+    int32_t* h_pairs_ = nullptr;          ///< pinned, mapped (slot, token) pairs for the ring scatter
+    int32_t* d_pairs_ = nullptr;
+    cudaEvent_t ring_done_ = nullptr;
     bool record_step(cudaStream_t cs, std::string& err, bool capture_dbg = false);
     bool ensure_graph(std::string& err);
 
@@ -131,6 +154,7 @@ private:
     float eps_ = 1e-6f;
     float theta_ = 1e7f;
     int k_cand_ = 1024;
+    float exit_conf_ = 0.0f;
     int k_sel_ = kKSel;
     int w_loc_ = kWLoc;
 
@@ -170,7 +194,7 @@ private:
     int32_t* h_meta_ = nullptr;          ///< [0]=anc_tok, [1]=anc_pos, [2]=valid_prev
     int32_t* m_meta_ = nullptr;
     int32_t* d_meta_ = nullptr;          ///< device copy updated inside graph
-    int32_t* h_out_ = nullptr;           ///< [0..6]=out_toks
+    int32_t* h_out_ = nullptr;           ///< [0..6]=out_toks, [8..14]=draft probs (float bits)
     int32_t* m_out_ = nullptr;
 
     // Workspace buffers (all fixed addresses for HIP Graph capture)

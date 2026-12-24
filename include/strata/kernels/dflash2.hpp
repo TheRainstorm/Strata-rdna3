@@ -70,6 +70,9 @@ void df2_gemm_variant(int v);
 void df2_attention_variant(int v);
 struct Df2Mat { const void* w; float* y; int n_out; };
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream);
+/// DSpine2 Tail early exit: df2_gemm launches recorded while set read *stop on the device and exit when it is non-zero
+/// (gemm_r / gemm_rp / gemm_rp_kpar forms).  nullptr (the default) turns it off.
+void df2_gemm_set_stop(const int32_t* stop);
 /// Planar quantization of rows x[ncols][K].
 void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream);
 /// RMS norm (weights gamma) of `rows` rows of N, written to xn (optional) and quantized.

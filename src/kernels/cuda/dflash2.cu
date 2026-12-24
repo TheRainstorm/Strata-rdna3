@@ -23,6 +23,7 @@ namespace {
 
 constexpr int HD = kDf2Hd;
 int g_gemm_variant = 0;   // bench only (df2_gemm_variant)
+const int32_t* g_gemm_stop = nullptr;   // df2_gemm_set_stop (DSpine2 Tail early exit); nullptr: never
 int g_attn_variant = 0;   // bench only (df2_attention_variant)
 
 void check(const char* what) {
@@ -672,7 +673,7 @@ __global__ void attn_merge_gqa_z_kernel(const Df2AttnZ z, int8_t* __restrict__ x
 // (lane = block * 2 + half: one 16-byte load per row).  The fp16 block scales follow all the int8 of the matrix, in the same tile order (8 rows x 16
 // blocks = 256 bytes a step).  Activations: x_q (int8 [col][n_in]) and x_d (float [col][n_in / 32]); a column's 512 bytes of a step are contiguous.
 struct Df2Seg { const int8_t* q; const __half* d; float* y; int n_out; int row0; };
-struct Df2Segs { Df2Seg s[3]; int n; };
+struct Df2Segs { Df2Seg s[3]; int n; const int32_t* stop = nullptr; };   // stop: when *stop != 0 the launch exits at once (DSpine2 Tail early exit)
 
 template <int WARPS, bool COMPUTE, int UNR = 2>
 __global__ void __launch_bounds__(WARPS * 32) gemm8_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in, int ncols) { STRATA_KACQ();
@@ -794,6 +795,7 @@ __device__ __forceinline__ void gemm_r_rows(const Df2Seg& sg, int row0, int sub,
 
 template <int WARPS, int R, int NC = 8>
 __global__ void __launch_bounds__(WARPS * 32) gemm_r_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in, int ncols) { STRATA_KACQ();
+    if (segs.stop != nullptr && *segs.stop != 0) return;
     constexpr int PER = 8 / R;   // warps per 8-row group
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int wg = blockIdx.x * WARPS + warp;
@@ -869,6 +871,7 @@ __device__ __forceinline__ void gemm_rp_rows(const Df2Seg& sg, int row0, int sub
 }
 template <int WARPS, int R, int STEPS, int PF, int NC = 8>
 __global__ void __launch_bounds__(WARPS * 32) gemm_rp_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int ncols) { STRATA_KACQ();
+    if (segs.stop != nullptr && *segs.stop != 0) return;
     constexpr int PER = 8 / R;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int wg = blockIdx.x * WARPS + warp;
@@ -882,6 +885,7 @@ __global__ void __launch_bounds__(WARPS * 32) gemm_rp_kernel(Df2Segs segs, const
 // Intra-block Split-K: KPAR warps cooperate on 1 row (RGROUPS rows per block), reducing via LDS with zero atomics.
 template <int RGROUPS, int KPAR, int STEPS, int PF, int NC>
 __global__ void __launch_bounds__(RGROUPS * KPAR * 32) gemm_rp_kpar_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int ncols) { STRATA_KACQ();
+    if (segs.stop != nullptr && *segs.stop != 0) return;
     static_assert(STEPS % KPAR == 0 && (STEPS / KPAR) % PF == 0, "gemm_rp_kpar_kernel: whole split-k/prefetch groups");
     constexpr int n_in = STEPS * 512, nb = n_in / 32, STEPS_P = STEPS / KPAR;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -1377,6 +1381,7 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
 }
 
 void df2_gemm_variant(int v) { g_gemm_variant = v; }
+void df2_gemm_set_stop(const int32_t* stop) { g_gemm_stop = stop; }
 void df2_attention_variant(int v) { g_attn_variant = v; }
 
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream) {
@@ -1390,6 +1395,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         rows += mats[i].n_out;
     }
     segs.n = n;
+    segs.stop = g_gemm_stop;
     const int8_t* xqp = static_cast<const int8_t*>(xq);
     cudaStream_t st = (cudaStream_t) stream;
     // [claude] q4dfuse: one row a warp (two from n_in 8192 on, the fc), 4 warps a block.  Q8 GEMM alone, 1 XTX, bitwise equal to gemm8_kernel<4>.

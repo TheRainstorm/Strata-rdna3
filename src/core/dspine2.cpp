@@ -78,6 +78,10 @@ Dspine2Drafter::~Dspine2Drafter() {
     fr(tail_q_); fr(tail_k_); fr(tail_v_); fr(tail_k_buf_); fr(tail_v_buf_); fr(tail_ao_);
     fr(tail_pfx_delta_); fr(tail_cand_sc_);
     fr(dbg_h_entry_); fr(dbg_h_layers_); fr(dbg_tail_h_finals_);
+    if (h_pairs_) cudaFreeHost(h_pairs_);
+    if (ring_done_) cudaEventDestroy(ring_done_);
+    if (p1_head_) cudaFree(p1_head_);
+    if (dvocab_) cudaFree(dvocab_);
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_out_) cudaFreeHost(h_out_);
     if (ev_wait_) cudaEventDestroy(ev_wait_);
@@ -395,6 +399,7 @@ bool Dspine2Drafter::bind_raw(int emb_type, const void* emb_w, size_t emb_rb,
         return false;
     }
 
+    if (!setup_p1_vocab(err)) return false;
     if (graph_exec_) { cudaGraphExecDestroy(graph_exec_); graph_exec_ = nullptr; }
     bound_ = true;
     std::fprintf(stderr, "strata dspine2: bound (k_cand=%d, k_sel=%d, drafter %.0f MiB of VRAM)\n",
@@ -432,6 +437,104 @@ bool Dspine2Drafter::bind(const NativeEmbed* embed, const NativeHead* head, cons
     return bind_raw(embed->type(), embed->device_data(), embed->row_bytes(),
                     head->type(), head->weights(), head->row_bytes(), head->rows(),
                     pools, (int) strata::kernels::qsa_real_shapes().page_size, s34, s38, err);
+}
+
+bool Dspine2Drafter::setup_p1_vocab(std::string& err) {
+    const char* vf = std::getenv("STRATA_DSP2_VOCAB");
+    if (vf == nullptr || vf[0] == '\0' || p1_head_ != nullptr) return true;
+    std::vector<int32_t> vocab;
+    if (std::FILE* f = std::fopen(vf, "rb")) {
+        std::fseek(f, 0, SEEK_END);
+        const long size = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        if (size >= 4 && size % 4 == 0) {
+            vocab.resize((size_t) size / 4);
+            if (std::fread(vocab.data(), 4, vocab.size(), f) != vocab.size()) vocab.clear();
+        }
+        std::fclose(f);
+    }
+    if (vocab.empty()) { std::fprintf(stderr, "strata dspine2: STRATA_DSP2_VOCAB %s unreadable: whole Pass-1 head\n", vf); return true; }
+    constexpr int64_t kSpecialFrom = 248044;   // control / added tokens (the chat template's)
+    const char* rv = std::getenv("STRATA_DSP2_RING");
+    int64_t ring_cap = rv != nullptr && rv[0] ? std::max<int64_t>(0, std::atoll(rv)) : 2048;
+    const int64_t rows = vocab_;
+    std::vector<char> in((size_t) rows, 0);
+    std::vector<int32_t> v2;
+    v2.reserve(vocab.size() + 512 + (size_t) ring_cap);
+    for (int32_t t : vocab) if (t >= 0 && t < rows && !in[(size_t) t]) { in[(size_t) t] = 1; v2.push_back(t); }
+    for (int64_t t = kSpecialFrom; t < rows; ++t) if (!in[(size_t) t]) { in[(size_t) t] = 1; v2.push_back((int32_t) t); }
+    p1_static_ = (int64_t) v2.size();
+    ring_cap = std::min<int64_t>(ring_cap, rows - p1_static_);
+    for (int64_t t = 0, k = 0; t < rows && k < ring_cap; ++t) if (!in[(size_t) t]) { in[(size_t) t] = 1; v2.push_back((int32_t) t); ++k; }
+    n_p1_ = (int64_t) v2.size();
+    ring_cap_ = ring_cap;
+    if (cudaMalloc((void**) &dvocab_, (size_t) n_p1_ * 4) != cudaSuccess ||
+        cudaMalloc((void**) &p1_head_, (size_t) n_p1_ * head_rb_) != cudaSuccess) {
+        err = "dspine2: the pruned Pass-1 head does not fit";
+        return false;
+    }
+    cudaMemcpy(dvocab_, v2.data(), (size_t) n_p1_ * 4, cudaMemcpyHostToDevice);
+    kernels::gather_rows(static_cast<const uint8_t*>(head_w_), (int64_t) head_rb_, dvocab_, n_p1_, p1_head_, nullptr);
+    if (cudaDeviceSynchronize() != cudaSuccess) { err = "dspine2: pruned Pass-1 head gather failed"; return false; }
+    vram_ += (uint64_t) n_p1_ * (4 + head_rb_);
+    slot_of_.assign((size_t) rows, -1);
+    slot_tok_ = v2;
+    for (size_t i = 0; i < v2.size(); ++i) slot_of_[(size_t) v2[i]] = (int32_t) i;
+    if (ring_cap_ > 0) {
+        void* hp = nullptr;
+        if (cudaHostAlloc(&hp, (size_t) ring_cap_ * 2 * 4, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &d_pairs_, hp, 0) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ring_done_, cudaEventDisableTiming) != cudaSuccess) {
+            err = "dspine2: the Pass-1 head ring's staging";
+            return false;
+        }
+        h_pairs_ = (int32_t*) hp;
+    }
+    std::fprintf(stderr, "strata dspine2: pruned Pass-1 head: %lld static tokens + %lld ring slots (%.1f MiB, %s)\n",
+                 (long long) p1_static_, (long long) ring_cap_, (double) ((uint64_t) n_p1_ * head_rb_) / 1048576.0, vf);
+    return true;
+}
+
+void Dspine2Drafter::note_tokens(const int32_t* tok, int64_t n) {
+    if (p1_head_ == nullptr || ring_cap_ <= 0) return;
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t t = tok[i];
+        if (t < 0 || (size_t) t >= slot_of_.size() || slot_of_[(size_t) t] >= 0) continue;
+        const int64_t slot = p1_static_ + (ring_next_++ % ring_cap_);
+        const int32_t old = slot_tok_[(size_t) slot];
+        if (old >= 0) slot_of_[(size_t) old] = -1;
+        slot_of_[(size_t) t] = (int32_t) slot;
+        slot_tok_[(size_t) slot] = t;
+        ring_pend_.push_back((int32_t) slot);
+        ring_pend_.push_back(t);
+    }
+}
+
+void Dspine2Drafter::note_tokens(const int64_t* tok, int64_t n) {
+    if (p1_head_ == nullptr || ring_cap_ <= 0) return;
+    std::vector<int32_t> t((size_t) std::max<int64_t>(n, 0));
+    for (int64_t i = 0; i < n; ++i) t[(size_t) i] = (int32_t) tok[i];
+    note_tokens(t.data(), n);
+}
+
+bool Dspine2Drafter::ring_flush(cudaStream_t s) {
+    if (ring_pend_.empty()) return true;
+    if (cudaEventSynchronize(ring_done_) != cudaSuccess) return false;   // the last scatter read its pairs
+    std::vector<char> seen((size_t) ring_cap_, 0);
+    int n = 0;
+    for (size_t i = ring_pend_.size(); i >= 2; i -= 2) {   // each slot's latest token only
+        const int32_t slot = ring_pend_[i - 2], t = ring_pend_[i - 1];
+        const size_t k = (size_t) (slot - p1_static_);
+        if (seen[k] || slot_tok_[(size_t) slot] != t) continue;
+        seen[k] = 1;
+        h_pairs_[2 * n] = slot; h_pairs_[2 * n + 1] = t; ++n;
+    }
+    ring_pend_.clear();
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    kernels::df2_ring_scatter(head_w_, (int64_t) head_rb_, d_pairs_, n, p1_head_, dvocab_, s);
+    ring_moved += n;
+    // the draft graph may go out as own packets on another queue: the rows are in place before it starts
+    return cudaEventRecord(ring_done_, s) == cudaSuccess && cudaStreamSynchronize(s) == cudaSuccess;
 }
 
 void Dspine2Drafter::reset() {
@@ -733,20 +836,29 @@ bool Dspine2Drafter::record_step(cudaStream_t cs, std::string& err, bool capture
             return false;
         }
         native_quantize_q8_1(hn_, xq_head_, kH, kProposals, cs);
-        if (native_mmvq_il_supported(head_type_, kProposals, vocab_)) {
+        const void* p1_w = p1_head_ != nullptr ? (const void*) p1_head_ : head_w_;   // the pruned head's rows, or the whole head
+        const int p1_v = p1_head_ != nullptr ? (int) n_p1_ : vocab_;
+        if (native_mmvq_il_supported(head_type_, kProposals, p1_v)) {
             native_q8_1_interleave(xq_head_, xil_head_, kH, kProposals, cs);
-            native_mmvq_il(head_type_, head_w_, xq_head_, xil_head_, p1_logits_, kH, vocab_, kProposals, cs);
+            native_mmvq_il(head_type_, p1_w, xq_head_, xil_head_, p1_logits_, kH, p1_v, kProposals, cs);
         } else {
-            native_mmvq(head_type_, head_w_, xq_head_, p1_logits_, kH, vocab_, kProposals, cs);
+            native_mmvq(head_type_, p1_w, xq_head_, p1_logits_, kH, p1_v, kProposals, cs);
         }
         pend(10);
-        dsp2_vocab_topk(p1_logits_, vocab_, k_cand_, topk_s1_v_, topk_s1_i_, p1_cand_ids_, cs);
+        dsp2_vocab_topk(p1_logits_, p1_v, k_cand_, topk_s1_v_, topk_s1_i_, p1_cand_ids_, cs,
+                        p1_head_ != nullptr ? dvocab_ : nullptr);
         pend(11);
 
         // ---- 4. 7-Step Sequential Causal Tail Corrector (zero standalone quant_rows!) ----
         uint8_t* xq_tcat = static_cast<uint8_t*>(xqp_) + 4096;
         float*   xd_tcat = xdp_ + 128;
+        // Tail early exit: from step 1 on, the step's heavy launches (GEMMs, candidate rescoring) read the stop flag the
+        // previous step's cand_argmax raises once the running draft confidence falls below the host's threshold.
+        struct StopReset { ~StopReset() { kernels::df2_gemm_set_stop(nullptr); kernels::dsp2_set_stop(nullptr); } } stop_reset;
         for (int s = 0; s < kProposals; ++s) {
+            const int32_t* stp = s > 0 ? d_meta_ + 4 : nullptr;
+            kernels::df2_gemm_set_stop(stp);
+            kernels::dsp2_set_stop(stp);
             dsp2_tail_innov_prep(s == 0 ? d_anc_tok : tail_cur_tok_, emb_type_, emb_w_, emb_rb_,
                                  head_type_, head_w_, head_rb_,
                                  qsp_e_in_7_ + (size_t) s * kH, qsp_u_spine_ + (size_t) s * 512,
@@ -776,7 +888,8 @@ bool Dspine2Drafter::record_step(cudaStream_t cs, std::string& err, bool capture
 
             dsp2_head_gather_dot(head_type_, head_w_, head_rb_, tail_m_, tail_pfx_delta_,
                                  p1_cand_ids_ + (size_t) s * k_cand_, nullptr, -1.0e30f, tail_cand_sc_,
-                                 1, k_cand_, vocab_, kH, tail_cur_tok_, m_out_ + s, cs);
+                                 1, k_cand_, vocab_, kH, tail_cur_tok_, m_out_ + s, cs,
+                                 reinterpret_cast<float*>(m_out_ + 8) + s, d_meta_, m_out_ + 15, s);
             pend(13);
         }
         if (prof) ++prof_rounds_;
@@ -794,7 +907,7 @@ bool Dspine2Drafter::ensure_graph(std::string& err) {
         err = "dspine2: begin capture failed";
         return false;
     }
-    kernels::copy_i32_from_mapped(d_meta_, m_meta_, 4, cs_);
+    kernels::copy_i32_from_mapped(d_meta_, m_meta_, 8, cs_);
     const bool ok = record_step(cs_, err, /*capture_dbg=*/false);
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
@@ -825,7 +938,7 @@ bool Dspine2Drafter::ensure_graph(std::string& err) {
 }
 
 bool Dspine2Drafter::draft(int32_t anc_tok, int64_t anc_pos, int32_t* out_toks,
-                           cudaStream_t wait_stream, std::string& err) {
+                           cudaStream_t wait_stream, std::string& err, float* out_probs) {
     if (!bound_) { err = "dspine2: not bound"; return false; }
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
@@ -849,9 +962,19 @@ bool Dspine2Drafter::draft(int32_t anc_tok, int64_t anc_pos, int32_t* out_toks,
         }
     }
 
+    note_tokens(&anc_tok, 1);
+    if (!ring_flush(cs_)) {
+        err = std::string("dspine2 ring flush: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
     h_meta_[0] = anc_tok;
     h_meta_[1] = (int32_t) anc_pos;
     h_meta_[2] = (anc_pos > 0) ? 1 : 0;
+    std::memcpy(&h_meta_[3], &exit_conf_, sizeof(float));
+    h_meta_[4] = 0;
+    const float one = 1.0f;
+    std::memcpy(&h_meta_[5], &one, sizeof(float));
+    h_out_[15] = kProposals;
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
     if (use_graph_) {
@@ -870,7 +993,7 @@ bool Dspine2Drafter::draft(int32_t anc_tok, int64_t anc_pos, int32_t* out_toks,
         if (timing_) cudaEventRecord(ev_t1_, cs_);
     } else {
         if (timing_) cudaEventRecord(ev_t0_, cs_);
-        kernels::copy_i32_from_mapped(d_meta_, m_meta_, 4, cs_);
+        kernels::copy_i32_from_mapped(d_meta_, m_meta_, 8, cs_);
         if (!record_step(cs_, err, /*capture_dbg=*/false)) return false;
         if (timing_) cudaEventRecord(ev_t1_, cs_);
     }
@@ -880,6 +1003,12 @@ bool Dspine2Drafter::draft(int32_t anc_tok, int64_t anc_pos, int32_t* out_toks,
         return false;
     }
     for (int s = 0; s < kProposals; ++s) out_toks[s] = h_out_[s];
+    const int n_valid = std::clamp<int>(h_out_[15], 1, kProposals);   // < 7: the Tail exited early (later drafts are stale)
+    if (out_probs) {
+        const float* hp = reinterpret_cast<const float*>(h_out_ + 8);
+        for (int s = 0; s < kProposals; ++s) out_probs[s] = s < n_valid ? hp[s] : 0.0f;
+    }
+    if (n_valid < kProposals) { ++exit_rounds; exit_steps_skipped += kProposals - n_valid; }
     ms_draft += ms_since(t0);
     if (timing_) {
         float g = 0.0f;
@@ -913,7 +1042,10 @@ bool Dspine2Drafter::run_parity(int32_t anc_tok, int32_t anc_pos, int32_t valid_
     h_meta_[0] = anc_tok;
     h_meta_[1] = anc_pos;
     h_meta_[2] = valid_prev;
-    kernels::copy_i32_from_mapped(d_meta_, m_meta_, 4, cs_);
+    h_meta_[3] = 0;   // parity: no early exit
+    h_meta_[4] = 0;
+    h_meta_[5] = 0;
+    kernels::copy_i32_from_mapped(d_meta_, m_meta_, 8, cs_);
     if (!record_step(cs_, err, /*capture_dbg=*/true)) return false;
     if (cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = std::string("dspine2 parity sync: ") + cudaGetErrorString(cudaGetLastError());

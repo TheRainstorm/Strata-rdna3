@@ -912,6 +912,14 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, int64_t n_expert,
     return true;
 }
 
+static float dsp2_exit_conf(double draft_conf) {
+    // DSpine2 Tail early exit threshold: STRATA_DSP2_EXIT=P overrides (0 off); else --draft-conf's window rule, unless the
+    // cost-aware selection (STRATA_DF2_ADAPTIVE=1) picks the window (it may take drafts past the confidence floor)
+    if (const char* v = std::getenv("STRATA_DSP2_EXIT"); v != nullptr && v[0] != '\0') return (float) std::atof(v);
+    if (const char* v = std::getenv("STRATA_DF2_ADAPTIVE"); v != nullptr && v[0] == '1') return 0.0f;
+    return draft_conf > 0.0 ? (float) draft_conf : 0.0f;
+}
+
 struct Options {
     std::string pack = "pack/full";
     std::vector<int64_t> tokens;      // the prompt, PRE-TOKENIZED
@@ -12815,8 +12823,9 @@ int main(int argc, char** argv) {
                 if (dsp2_solo) return 1;
                 use_dsp2 = false;
             } else {
-                std::fprintf(stderr, "strata serve: DSpine2-b8 drafter on (%s, k_cand=%d, %.0f MiB VRAM), %s\n",
-                             o.draft_model.c_str(), dsp2.k_cand(), (double) dsp2.vram_bytes() / 1048576.0,
+                dsp2.set_exit_conf(dsp2_exit_conf(o.draft_conf));
+                std::fprintf(stderr, "strata serve: DSpine2-b8 drafter on (%s, k_cand=%d, %.0f MiB VRAM, tail exit %.2f), %s\n",
+                             o.draft_model.c_str(), dsp2.k_cand(), (double) dsp2.vram_bytes() / 1048576.0, (double) dsp2.exit_conf(),
                              dsp2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback");
             }
         }
@@ -19245,6 +19254,7 @@ int main(int argc, char** argv) {
             } else if (use_dsp2) {
                 dsp2.reset();
                 dsp2_pf_cont = false;
+                dsp2.note_tokens(cur.data(), n);   // the prompt's tokens into the pruned Pass-1 head's ring (its last ones last)
                 // Only need the last <= 3 prompt tokens before the final prompt token (which runs as first_window T=1)
                 const int64_t dsp_first = std::max<int64_t>(read_from, n - 4);
                 sp.set_taps(strata::core::Dspine2Drafter::tap_layers_block_input(), dsp_first, 4, /*block_input=*/true);
@@ -22248,7 +22258,7 @@ int main(int argc, char** argv) {
                 policy.set_context(p);
                 if (use_mtp && spec_cost && !first_window && !df2_round && !dsp2_round) {
                     T = std::clamp(chain_rows, 1, S_mtp);
-                } else if ((use_mtp || df2_round) && req_spec_min_p > 0.0) {
+                } else if ((use_mtp || df2_round || dsp2_round) && req_spec_min_p > 0.0) {
                     T = 1;
                     double cum = 1.0;
                     while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) {
@@ -22261,7 +22271,7 @@ int main(int argc, char** argv) {
                 static const bool df2_adapt_cal = [] { const char* v = std::getenv("STRATA_DF2_ADAPT_CAL"); return v != nullptr && v[0] == '1'; }();
                 static const double df2_adapt_gamma = [] { const char* v = std::getenv("STRATA_DF2_ADAPT_GAMMA"); return v != nullptr && v[0] ? std::atof(v) : 1.0; }();
                 static const double df2_adapt_margin = [] { const char* v = std::getenv("STRATA_DF2_ADAPT_MARGIN"); return v != nullptr && v[0] ? std::atof(v) : 0.0; }();
-                if (df2_round && df2_adaptive) {
+                if ((df2_round || dsp2_round) && df2_adaptive) {
                     // Cost-aware DFlash2 window selection: pick T in 1..S_mtp maximizing expected tokens / round_cost(T)
                     // over all parallel draft probabilities (deterministic with frozen policy costs).
                     T = 1;
@@ -22279,7 +22289,7 @@ int main(int argc, char** argv) {
                             T = t;
                         }
                     }
-                } else if (df2_round && o.draft_conf > 0.0) {   // DFlash2's own confidence (as in the CLI run): the chance that every draft so far holds
+                } else if ((df2_round || dsp2_round) && o.draft_conf > 0.0) {   // DFlash2's / DSpine2's own confidence (as in the CLI run): the chance that every draft so far holds
                     T = 1;
                     double chain = 1.0;
                     while (T < S_mtp && (chain *= (double) dprob[(size_t) T - 1]) >= o.draft_conf) ++T;
@@ -22742,13 +22752,15 @@ int main(int argc, char** argv) {
                     drafted = dsp2.commit_verify(ver.head_mixed_dev(), ver.tap_dev(), a + 1, new_seq_len,
                                                  ver.qsa_sel_5_dev(), ver.qsa_sel_layer_stride(), ver.qsa_sel_cap(),
                                                  (int) std::min<int64_t>(new_seq_len, ver.qsa_sel_cap()), ver.stream(), err);
+                    if (drafted) dsp2.note_tokens(outv.data(), a + 1);   // the committed tokens into the Pass-1 ring
                     if (drafted && draft_now) {
                         int32_t dd[strata::core::Dspine2Drafter::kProposals];
-                        drafted = dsp2.draft(outv[(size_t) a], new_seq_len, dd, ver.stream(), err);
+                        float pp[strata::core::Dspine2Drafter::kProposals];
+                        drafted = dsp2.draft(outv[(size_t) a], new_seq_len, dd, ver.stream(), err, pp);
                         if (drafted) {
                             for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dspine2Drafter::kProposals; ++i) {
                                 drafts[i] = dd[i];
-                                dprob[i] = 1.0f;
+                                dprob[i] = pp[i];   // the Tail's sequential (conditional) confidence of each draft
                             }
                         }
                     }
@@ -23552,6 +23564,7 @@ int main(int argc, char** argv) {
         } else if (use_dsp2) {
             dsp2.reset();
             dsp2_pf_cont = false;
+            dsp2.note_tokens(o.tokens.data(), (int64_t) o.tokens.size());
             prefill.set_taps(strata::core::Dspine2Drafter::tap_layers_block_input(), std::max<int64_t>(0, n_prompt - 4), 4, /*block_input=*/true);
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
                 const bool ok = dsp2.commit_prefill(nullptr, taps, (int) rows, pos0 + rows,
@@ -23934,8 +23947,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --draft dspine2: %s\n", err.c_str());
             use_dsp2 = false;
         }
-        if (use_dsp2) std::fprintf(stderr, "strata generate: DSpine2-b8 drafter on (%s, k_cand=%d, %.0f MiB VRAM)\n",
-                                   o.draft_model.c_str(), dsp2.k_cand(), (double) dsp2.vram_bytes() / 1048576.0);
+        if (use_dsp2) {
+            dsp2.set_exit_conf(dsp2_exit_conf(o.draft_conf));
+            std::fprintf(stderr, "strata generate: DSpine2-b8 drafter on (%s, k_cand=%d, %.0f MiB VRAM, tail exit %.2f)\n",
+                         o.draft_model.c_str(), dsp2.k_cand(), (double) dsp2.vram_bytes() / 1048576.0, (double) dsp2.exit_conf());
+        }
         if (dsp2_solo && !use_dsp2) {
             std::fprintf(stderr, "strata generate: --draft-fallback none: DSpine2 did not start and no MTP layer is loaded\n");
             return 1;
@@ -24301,11 +24317,13 @@ int main(int argc, char** argv) {
                 if (!dsp2.commit_verify(ver.head_mixed_dev(), ver.tap_dev(), a_ + 1, new_seq_len,
                                         ver.qsa_sel_5_dev(), ver.qsa_sel_layer_stride(), ver.qsa_sel_cap(),
                                         (int) std::min<int64_t>(new_seq_len, ver.qsa_sel_cap()), ver.stream(), err)) return false;
+                dsp2.note_tokens(outv.data(), a_ + 1);   // the committed tokens into the Pass-1 ring
                 int32_t dd[strata::core::Dspine2Drafter::kProposals];
-                if (!dsp2.draft(outv[(size_t) a_], new_seq_len, dd, ver.stream(), err)) return false;
+                float pp[strata::core::Dspine2Drafter::kProposals];
+                if (!dsp2.draft(outv[(size_t) a_], new_seq_len, dd, ver.stream(), err, pp)) return false;
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dspine2Drafter::kProposals; ++i) {
                     drafts[i] = dd[i];
-                    dprob[i] = 1.0f;
+                    dprob[i] = pp[i];   // the Tail's sequential (conditional) confidence of each draft
                 }
                 return true;
             }
@@ -24357,7 +24375,7 @@ int main(int argc, char** argv) {
                 while (T < S_mtp && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
             }
 #if defined(STRATA_HAVE_DFLASH2)
-            if (use_df2 && o.draft_conf > 0.0) {   // DFlash2's own confidence: the chance that every draft so far holds, from the selector's probabilities
+            if ((use_df2 || use_dsp2) && o.draft_conf > 0.0) {   // DFlash2's / DSpine2's own confidence: the chance that every draft so far holds, from the selector's probabilities
                 T = 1;
                 double chain = 1.0;
                 while (T < S_mtp && (chain *= (double) dprob[(size_t) T - 1]) >= o.draft_conf) ++T;
@@ -24647,6 +24665,9 @@ int main(int argc, char** argv) {
         if (use_dsp2 && dsp2.rounds > 0)
             std::printf("%-24s %.3f ms/round drafting (%lld rounds, GPU %.3f), %.0f MiB of VRAM\n", "dspine2", dsp2.ms_draft / (double) dsp2.rounds,
                         (long long) dsp2.rounds, dsp2.ms_gpu / (double) dsp2.rounds, (double) dsp2.vram_bytes() / 1048576.0);
+        if (use_dsp2 && dsp2.exit_rounds > 0)
+            std::printf("%-24s %lld rounds exited early, %.2f Tail steps skipped a round\n", "dspine2 tail exit",
+                        (long long) dsp2.exit_rounds, (double) dsp2.exit_steps_skipped / (double) std::max<int64_t>(1, dsp2.rounds));
         else if (use_df2 && df2.rounds > 0)
             std::printf("%-24s %.3f ms/round drafting (%lld rounds, GPU %.3f), %.0f MiB of VRAM\n", "dflash2", df2.ms_draft / (double) df2.rounds,
                         (long long) df2.rounds, df2.ms_gpu / (double) df2.rounds, (double) df2.vram_bytes() / 1048576.0);
